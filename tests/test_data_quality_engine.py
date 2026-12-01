@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from src.data.mie.models import Observation
 from src.data.quality_engine import (
     DataQualityRecord,
     DataQualityReport,
@@ -111,3 +112,74 @@ def test_quality_engine_stale_data() -> None:
     assert report.status == QualityStatus.PASS_WITH_WARNINGS
     assert report.stale_records_count == 1
     assert any(issue.code == "P06_STALE_DATA" for issue in report.issues)
+def test_quality_engine_preserves_mie_observation_identity() -> None:
+    now = datetime.now(UTC)
+
+    observation = Observation(
+        source_id="world_bank.gdp_current_usd",
+        indicator_id="NY.GDP.MKTP.CD",
+        value=100.5,
+        unit="USD",
+        geography="DZA",
+        period="2025",
+        source_mode="WORLD_BANK_API",
+        source_url="https://api.worldbank.org/test",
+        retrieved_at=now,
+        classification="FACT",
+        validation_status="UNVERIFIED",
+        confidence_level="MEDIUM",
+        attributes={},
+        observation_id="obs-test-001",
+        provenance_id="prov-test-001",
+    )
+
+    report = evaluate_data_quality(
+        [observation],
+        reference_time=now,
+    )
+
+    assert report.status == QualityStatus.PASS
+    assert report.valid_records_count == 1
+
+    validated = report.valid_records[0]
+
+    assert validated.observation_id == "obs-test-001"
+    assert validated.provenance_id == "prov-test-001"
+
+    # P06 must not mutate the original MIE observation.
+    assert observation.observation_id == "obs-test-001"
+    assert observation.provenance_id == "prov-test-001"
+
+
+def test_quality_engine_quarantines_high_confidence_comtrade_mirror() -> None:
+    now = datetime.now(UTC)
+
+    record = {
+        "source_id": "comtrade.selected_reporter_mirror_exports",
+        "indicator_id": "8703",
+        "value": 100000,
+        "unit": "USD",
+        "geography": "DZA",
+        "period": "2025",
+        "source_mode": "COMTRADE_X_PREVIEW",
+        "source_url": "https://comtradeapi.un.org/test",
+        "retrieved_at": now.isoformat(),
+        "classification": "FACT",
+        "validation_status": "UNVERIFIED",
+        "confidence_level": "HIGH",
+    }
+
+    report = evaluate_data_quality(
+        [record],
+        reference_time=now,
+    )
+
+    assert report.status == QualityStatus.QUARANTINE
+    assert report.valid_records_count == 0
+    assert report.quarantined_records_count == 1
+
+    assert any(
+        issue.code == "P06_MIRROR_HIGH_CONFIDENCE_VIOLATION"
+        and issue.severity.value == "ERROR"
+        for issue in report.issues
+    )

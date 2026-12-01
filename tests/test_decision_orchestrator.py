@@ -352,3 +352,156 @@ def test_partial_mie_prevents_ready_for_human_review(opportunity):
     assert any(
         "MIE collection is incomplete" in item for item in result.missing_information
     )
+
+def test_p06_quarantine_blocks_p04_even_with_valid_records(
+    opportunity,
+    evidence_bundle,
+):
+    mie = Mock()
+    mie.collect.return_value = evidence_bundle
+
+    quality_report = SimpleNamespace(
+        status="QUARANTINE",
+        valid_records_count=1,
+        valid_records=(SimpleNamespace(value=100.0),),
+        model_dump=lambda **kwargs: {
+            "status": "QUARANTINE",
+            "valid_records_count": 1,
+        },
+    )
+
+    quality = Mock(return_value=quality_report)
+    p04 = Mock()
+
+    orchestrator = DecisionOrchestrator(
+        mie=mie,
+        quality_evaluator=quality,
+        p04_evaluator=p04,
+    )
+
+    result = orchestrator.execute(
+        opportunity=opportunity,
+        start_year=2020,
+        end_year=2025,
+    )
+
+    assert result.p04_decision is None
+    assert result.critical_blockers
+
+    mie.collect.assert_called_once()
+    quality.assert_called_once()
+    p04.assert_not_called()
+
+def test_p06_failure_prevents_p04_execution(opportunity, evidence_bundle):
+    mie = Mock()
+    mie.collect.return_value = evidence_bundle
+
+    quality = Mock(side_effect=RuntimeError("P06 unavailable"))
+    p04 = Mock()
+
+    orchestrator = DecisionOrchestrator(
+        mie=mie,
+        quality_evaluator=quality,
+        p04_evaluator=p04,
+    )
+
+    result = orchestrator.execute(
+        opportunity=opportunity,
+        start_year=2020,
+        end_year=2025,
+    )
+
+    assert result.p04_decision is None
+    assert result.decision_readiness == DecisionReadiness.INCOMPLETE
+
+    executions = {
+        item.engine_name: item.status
+        for item in result.engine_executions
+    }
+
+    assert executions["MIE"] == EngineStatus.COMPLETED
+    assert executions["P06"] == EngineStatus.FAILED
+    assert executions["P04"] == EngineStatus.NOT_RUN
+
+    quality.assert_called_once()
+    p04.assert_not_called()
+
+
+def test_p04_failure_does_not_produce_successful_decision(
+    opportunity,
+    evidence_bundle,
+):
+    mie = Mock()
+    mie.collect.return_value = evidence_bundle
+
+    quality = Mock(return_value=make_quality_report("PASS"))
+    p04 = Mock(side_effect=RuntimeError("P04 unavailable"))
+
+    orchestrator = DecisionOrchestrator(
+        mie=mie,
+        quality_evaluator=quality,
+        p04_evaluator=p04,
+    )
+
+    result = orchestrator.execute(
+        opportunity=opportunity,
+        start_year=2020,
+        end_year=2025,
+    )
+
+    assert result.p04_decision is None
+    assert result.decision_readiness == DecisionReadiness.INCOMPLETE
+
+    executions = {
+        item.engine_name: item.status
+        for item in result.engine_executions
+    }
+
+    assert executions["MIE"] == EngineStatus.COMPLETED
+    assert executions["P06"] == EngineStatus.COMPLETED
+    assert executions["P04"] == EngineStatus.FAILED
+
+    assert any(
+        "P04 opportunity assessment failed" in item
+        for item in result.missing_information
+    )
+
+
+def test_empty_mie_retrievals_prevent_downstream_execution(opportunity):
+    mie = Mock()
+    mie.collect.return_value = SimpleNamespace(
+        bundle_id="empty-bundle",
+        schema_version="1.0",
+        observations=(),
+        retrievals=(),
+    )
+
+    quality = Mock()
+    p04 = Mock()
+
+    orchestrator = DecisionOrchestrator(
+        mie=mie,
+        quality_evaluator=quality,
+        p04_evaluator=p04,
+    )
+
+    result = orchestrator.execute(
+        opportunity=opportunity,
+        start_year=2020,
+        end_year=2025,
+    )
+
+    assert result.p04_decision is None
+    assert result.decision_readiness == DecisionReadiness.INCOMPLETE
+
+    executions = {
+        item.engine_name: item.status
+        for item in result.engine_executions
+    }
+
+    assert executions["MIE"] == EngineStatus.FAILED
+    assert executions["P06"] == EngineStatus.NOT_RUN
+    assert executions["P04"] == EngineStatus.NOT_RUN
+
+    quality.assert_not_called()
+    p04.assert_not_called()

@@ -1,0 +1,19 @@
+Structure du dossier
+Le numÚro de sÚrie du volume est DA15-3896
+C:\USERS\HP\DOCUMENTS\CODEX\ACCES_ALGERIA\SRC\LPSME
+|   models.py
+|   normalization.py
+|   resolution.py
+|   sources.py
+|   storage.py
+|   verification.py
+|   __init__.py
+|
+\---__pycache__
+        models.cpython-312.pyc
+        normalization.cpython-312.pyc
+        resolution.cpython-312.pyc
+        sources.cpython-312.pyc
+        storage.cpython-312.pyc
+        verification.cpython-312.pyc
+        __init__.cpython-312.pyc

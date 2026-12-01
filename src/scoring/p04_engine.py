@@ -361,13 +361,13 @@ def evaluate_opportunity(opportunity: P04Opportunity) -> DecisionPackage:
     for dimension in DIMENSIONS:
         dim_item = opportunity.dimensions.get(dimension)
         explanation[dimension] = {
-            "score_0_to_10": item.score if item else None,
+            "score_0_to_10": dim_item.score if dim_item else None,
             "weight": DEFAULT_WEIGHTS[dimension],
             "weighted_points_0_to_100": score_result.breakdown[dimension],
-            "reliability": item.reliability.value if item else None,
-            "rationale": item.reason if item else None,
-            "evidence_refs": list(item.sources) if item else [],
-            "missing_evidence": item is None or item.score is None,
+            "reliability": dim_item.reliability.value if dim_item else None,
+            "rationale": dim_item.reason if dim_item else None,
+            "evidence_refs": list(dim_item.sources) if dim_item else [],
+            "missing_evidence": dim_item is None or dim_item.score is None,
         }
     return DecisionPackage(
         opportunity_id=opportunity.opportunity_id,

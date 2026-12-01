@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlencode
 
 import pandas as pd
 
+from src.data.mie.evidence_integration import (
+    create_mie_provenance_tracker,
+    create_observation_identity,
+)
 from src.data.mie.metadata import (
     COMTRADE_DIRECT,
     COMTRADE_MIRROR,
@@ -20,10 +25,27 @@ from src.infrastructure.adapters.comtrade_adapter import ComtradeAdapter
 
 
 class MarketIntelligenceEngine:
-    def __init__(self, comtrade: Any | None = None, world_bank: Any | None = None) -> None:
-        self.comtrade = (comtrade if comtrade is not None else
-                         ComtradeAdapter(strict_errors=True))
-        self.world_bank = world_bank if world_bank is not None else WorldBankRESTClient()
+    def __init__(
+        self,
+        comtrade: Any | None = None,
+        world_bank: Any | None = None,
+        provenance_storage_path: str | None = None,
+    ) -> None:
+        self.comtrade = (
+            comtrade
+            if comtrade is not None
+            else ComtradeAdapter(strict_errors=True)
+        )
+
+        self.world_bank = (
+            world_bank
+            if world_bank is not None
+            else WorldBankRESTClient()
+        )
+
+        self.provenance_tracker = create_mie_provenance_tracker(
+            storage_path=provenance_storage_path,
+        )
 
     def collect(self, start_year: int, end_year: int) -> EvidenceBundle:
         if start_year > end_year:
@@ -41,11 +63,55 @@ class MarketIntelligenceEngine:
         for reporter in reporters:
             self._collect_trade(years, periods, observations, retrievals, reporter, "X", "12",
                                 COMTRADE_MIRROR)
+
+        linked_observations: list[Observation] = []
+
+        for observation in observations:
+            observation_id = create_observation_identity(
+                source_id=observation.source_id,
+                indicator_id=observation.indicator_id,
+                unit=observation.unit,
+                geography=observation.geography,
+                period=observation.period,
+                attributes=observation.attributes,
+            )
+
+            provenance = self.provenance_tracker.register_provenance(
+                source_id=observation.source_id,
+                record_key=observation_id,
+                source_url=observation.source_url,
+                validation_status=observation.validation_status,
+                confidence_level=observation.confidence_level,
+                lineage_metadata={
+                    "observation_id": observation_id,
+                    "indicator_id": observation.indicator_id,
+                    "unit": observation.unit,
+                    "geography": observation.geography,
+                    "period": observation.period,
+                    "source_mode": observation.source_mode,
+                },
+            )
+
+            linked_observations.append(
+                replace(
+                    observation,
+                    observation_id=observation_id,
+                    provenance_id=provenance.provenance_id,
+                )
+            )
+
+        observations = linked_observations
+
         return EvidenceBundle.create(
-            parameters={"start_year": start_year, "end_year": end_year,
-                        "hs_codes": ["8703", "8704"], "mirror_reporters": reporters},
-            observations=observations, retrievals=retrievals,
-        )
+    parameters={
+        "start_year": start_year,
+        "end_year": end_year,
+        "hs_codes": ["8703", "8704"],
+        "mirror_reporters": reporters,
+    },
+    observations=observations,
+    retrievals=retrievals,
+)
 
     def _collect_world_bank(self, years: list[int], periods: tuple[str, ...],
                             observations: list[Observation], retrievals: list[Retrieval]) -> None:

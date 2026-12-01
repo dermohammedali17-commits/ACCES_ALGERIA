@@ -59,6 +59,8 @@ class DataQualityRecord(BaseModel):
     classification: str = Field(default="FACT", min_length=1)
     validation_status: str = Field(default="UNVERIFIED", min_length=1)
     confidence_level: str | None = None
+    observation_id: str | None = None
+    provenance_id: str | None = None
 
     @field_validator("retrieved_at", mode="before")
     @classmethod
@@ -129,6 +131,8 @@ def _coerce_input_record(item: Observation | DataQualityRecord | dict[str, Any])
             "classification": item.classification,
             "validation_status": item.validation_status,
             "confidence_level": item.confidence_level,
+            "observation_id": item.observation_id,
+            "provenance_id": item.provenance_id,
         }
     if isinstance(item, dict):
         return dict(item)
@@ -149,9 +153,12 @@ def evaluate_data_quality(
     if not (0.0 <= min_completeness_ratio <= 1.0):
         raise ValueError("min_completeness_ratio must be between 0.0 and 1.0")
 
-    now = (reference_time or datetime.now(UTC)).astimezone(UTC)
-    if reference_time is not None and reference_time.tzinfo is None:
+    if reference_time is not None and (
+        reference_time.tzinfo is None or reference_time.utcoffset() is None
+    ):
         raise ValueError("reference_time must be timezone-aware")
+
+    now = (reference_time or datetime.now(UTC)).astimezone(UTC)
 
     freshness_cutoff = now - timedelta(days=max_age_days)
     issues: list[QualityIssue] = []
@@ -305,7 +312,12 @@ def evaluate_data_quality(
             )
 
         # Mirror source transparency warning
-        if record.source_mode.upper() == "MIRROR" and record.confidence_level == "HIGH":
+        is_mirror_source = (
+            record.source_id == "comtrade.selected_reporter_mirror_exports"
+            or record.source_mode.upper().startswith(("MIRROR", "COMTRADE_X_"))
+        )
+
+        if is_mirror_source and (record.confidence_level or "").upper() == "HIGH":
             quarantined_count += 1
             issues.append(
                 QualityIssue(

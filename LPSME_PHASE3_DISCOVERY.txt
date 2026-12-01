@@ -1,0 +1,53 @@
+
+
+Path       : C:\Users\HP\Documents\Codex\ACCES_ALGERIA\src\data\quality_engine.py
+LineNumber : 54
+Line       :     geography: str = Field(min_length=1)
+
+Path       : C:\Users\HP\Documents\Codex\ACCES_ALGERIA\src\data\quality_engine.py
+LineNumber : 89
+Line       :             self.geography.strip(),
+
+Path       : C:\Users\HP\Documents\Codex\ACCES_ALGERIA\src\data\quality_engine.py
+LineNumber : 124
+Line       :             "geography": item.geography,
+
+Path       : C:\Users\HP\Documents\Codex\ACCES_ALGERIA\src\data\mie\engine.py
+LineNumber : 82
+Line       :                     source.source_id, code, value, source.unit, source.geography, year,
+
+Path       : C:\Users\HP\Documents\Codex\ACCES_ALGERIA\src\data\mie\engine.py
+LineNumber : 124
+Line       :                     source.geography, year, f"COMTRADE_{flow}_{source_mode}",
+
+Path       : C:\Users\HP\Documents\Codex\ACCES_ALGERIA\src\data\mie\metadata.py
+LineNumber : 23
+Line       :         ("Not product-specific; geography, definition and scope require validation.",),
+
+Path       : C:\Users\HP\Documents\Codex\ACCES_ALGERIA\src\data\mie\models.py
+LineNumber : 18
+Line       :     geography: str
+
+Path       : C:\Users\HP\Documents\Codex\ACCES_ALGERIA\src\data\mie\models.py
+LineNumber : 33
+Line       :     geography: str
+
+Path       : C:\Users\HP\Documents\Codex\ACCES_ALGERIA\src\data\mie\presentation.py
+LineNumber : 21
+Line       :                      f"{observation.geography} | {observation.source_mode} | "
+
+Path       : C:\Users\HP\Documents\Codex\ACCES_ALGERIA\src\evidence\source_registry.py
+LineNumber : 40
+Line       :     geography: str = Field(min_length=1)
+
+Path       : C:\Users\HP\Documents\Codex\ACCES_ALGERIA\src\evidence\source_registry.py
+LineNumber : 63
+Line       :                 geography="GLOBAL",
+
+Path       : C:\Users\HP\Documents\Codex\ACCES_ALGERIA\src\evidence\source_registry.py
+LineNumber : 75
+Line       :                 geography="GLOBAL",
+
+Path       : C:\Users\HP\Documents\Codex\ACCES_ALGERIA\src\scoring\p04_engine.py
+LineNumber : 1
+Line       : """P04 eligibility, scoring hand-off, explanation, and quarantine contracts.

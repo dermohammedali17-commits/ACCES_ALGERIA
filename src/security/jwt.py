@@ -35,9 +35,11 @@ class TokenService:
 
         now = datetime.now(UTC)
 
-        expiration = expires_at_dt or (
-            now + timedelta(minutes=settings.jwt_access_token_expire_minutes)
+        max_expiration = now + timedelta(
+            minutes=settings.jwt_access_token_expire_minutes
         )
+
+        expiration = expires_at_dt or max_expiration
 
         if expiration.tzinfo is None:
             expiration = expiration.replace(tzinfo=UTC)
@@ -46,6 +48,11 @@ class TokenService:
 
         if expiration <= now:
             raise ValueError("Token expiration must be in the future.")
+
+        if expiration > max_expiration:
+            raise ValueError(
+                "Token expiration exceeds the configured maximum lifetime."
+            )
 
         payload = {
             "sub": user_id,
@@ -130,10 +137,13 @@ class SessionAuthService:
     @staticmethod
     def _to_utc(value: Any) -> datetime:
         if isinstance(value, str):
-            value = datetime.fromisoformat(value)
+            try:
+                value = datetime.fromisoformat(value)
+            except ValueError as exc:
+                raise ValueError("Invalid session expiration.") from exc
 
         if not isinstance(value, datetime):
-         raise TypeError("Invalid session expiration.")
+            raise TypeError("Invalid session expiration.")
 
         if value.tzinfo is None:
             return value.replace(tzinfo=UTC)

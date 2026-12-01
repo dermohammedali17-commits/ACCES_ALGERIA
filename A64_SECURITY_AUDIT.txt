@@ -1,0 +1,3181 @@
+ACCESS ALGERIA - A6.4 SECURITY AUDIT
+
+==========================================================================================
+FILE: C:\Users\HP\Documents\Codex\ACCES_ALGERIA\src\api\app.py
+==========================================================================================
+from __future__ import annotations
+
+from fastapi import FastAPI
+
+from src.api.core.config import settings
+from src.api.middleware.rate_limiter import LoginRateLimitMiddleware
+from src.api.middleware.security_headers import SecurityHeadersMiddleware
+from src.api.routers.auth import router as auth_router
+from src.api.routers.lpsme import router as lpsme_router
+
+app = FastAPI(
+    title=settings.app_name,
+    version="1.0.0",
+    docs_url="/docs",
+    redoc_url="/redoc",
+)
+# Security Middleware
+app.add_middleware(
+    LoginRateLimitMiddleware,
+    settings=settings,
+)
+app.add_middleware(
+    SecurityHeadersMiddleware,
+    settings=settings,
+)
+# API Routers
+app.include_router(
+    lpsme_router,
+    prefix=settings.api_v1_prefix,
+)
+
+app.include_router(
+    auth_router,
+    prefix=settings.api_v1_prefix,
+)
+
+
+@app.get("/health", tags=["Health"])
+def health_check() -> dict[str, str]:
+    return {
+        "status": "healthy",
+        "environment": settings.environment,
+    }
+
+==========================================================================================
+FILE: C:\Users\HP\Documents\Codex\ACCES_ALGERIA\src\api\dependencies\auth.py
+==========================================================================================
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+from fastapi import Depends, Header, HTTPException, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+
+from src.persistence.workspace_store import WorkspaceStore
+from src.security.jwt import SessionAuthService
+
+bearer_scheme = HTTPBearer(auto_error=False)
+
+
+def get_current_user(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+) -> dict[str, Any]:
+    """Authenticate the current user using a Bearer access token."""
+
+    if credentials is None or credentials.scheme.lower() != "bearer":
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Could not validate credentials.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    try:
+        return SessionAuthService().authenticate_request(
+            credentials.credentials
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Could not validate credentials.",
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
+
+
+def get_current_workspace_membership(
+    workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Require active membership in the requested workspace."""
+
+    workspace_store = WorkspaceStore()
+
+    workspace = workspace_store.get_workspace(workspace_id)
+
+    if workspace is None or not workspace["is_active"]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access to this workspace is not permitted.",
+        )
+
+    membership = workspace_store.get_membership(
+        workspace_id,
+        current_user["user_id"],
+    )
+
+    if membership is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access to this workspace is not permitted.",
+        )
+
+    return membership
+
+
+def require_workspace_roles(
+    *allowed_roles: str,
+) -> Callable[..., dict[str, Any]]:
+    """Create a dependency that restricts access to specified roles."""
+
+    normalized_roles = {
+        role.strip().upper()
+        for role in allowed_roles
+        if isinstance(role, str) and role.strip()
+    }
+
+    valid_roles = WorkspaceStore.ROLES
+
+    if not normalized_roles or not normalized_roles.issubset(valid_roles):
+        raise ValueError("Invalid or missing workspace roles.")
+
+    def role_dependency(
+        membership: dict[str, Any] = Depends(
+            get_current_workspace_membership
+        ),
+    ) -> dict[str, Any]:
+        if membership["role"] not in normalized_roles:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Insufficient workspace permissions.",
+            )
+
+        return membership
+
+    return role_dependency
+
+==========================================================================================
+FILE: C:\Users\HP\Documents\Codex\ACCES_ALGERIA\src\api\routers\auth.py
+==========================================================================================
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta, timezone
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel, EmailStr, Field
+
+from src.api.core.config import settings
+from src.api.dependencies.auth import get_current_user
+from src.persistence.auth_store import AuthStore
+from src.security.jwt import SessionAuthService, TokenService
+
+router = APIRouter(prefix="/auth", tags=["Authentication"])
+
+
+class LoginRequest(BaseModel):
+    email: EmailStr
+    password: str = Field(..., min_length=1)
+
+
+class LoginResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    expires_at: int
+    user_id: str
+    email: str
+
+
+class LogoutResponse(BaseModel):
+    message: str
+
+
+@router.post("/login", response_model=LoginResponse)
+def login(payload: LoginRequest) -> dict[str, Any]:
+    """Authenticate user credentials, create a persistent session, and issue a session-bound JWT."""
+    auth_store = AuthStore()
+    norm_email = auth_store.normalize_email(payload.email)
+
+    generic_err = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Invalid email or password.",
+    )
+
+    password_valid = auth_store.verify_user_password(
+        norm_email,
+        payload.password,
+    )
+
+    user = auth_store.get_user_by_email(norm_email)
+
+    if not password_valid or not user or not user["is_active"]:
+        raise generic_err
+
+    # Unified UTC expiration calculation shared between session and JWT
+    now_utc = datetime.now(UTC)
+    expire_delta_mins = settings.jwt_access_token_expire_minutes
+    expires_dt = now_utc + timedelta(minutes=expire_delta_mins)
+
+    session_id = auth_store.create_session(user["user_id"], expires_dt.isoformat())
+
+    token, exp_epoch = TokenService.create_access_token(
+        user_id=user["user_id"],
+        session_id=session_id,
+        permissions_version=user["permissions_version"],
+        expires_at_dt=expires_dt,
+    )
+
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "expires_at": exp_epoch,
+        "user_id": user["user_id"],
+        "email": user["email"],
+    }
+
+
+@router.post("/logout", response_model=LogoutResponse)
+def logout(current_user: dict[str, Any] = Depends(get_current_user)) -> dict[str, str]:
+    """Revoke the current persisted session, immediately invalidating the associated JWT."""
+    auth_store = AuthStore()
+    session_id = current_user["session_id"]
+    auth_store.revoke_session(session_id)
+    return {"message": "Successfully logged out."}
+
+
+@router.get("/me")
+def get_current_user_profile(current_user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    """Return profile details for the authenticated user session."""
+    return {
+        "user_id": current_user["user_id"],
+        "email": current_user["email"],
+        "session_id": current_user["session_id"],
+    }
+
+==========================================================================================
+FILE: C:\Users\HP\Documents\Codex\ACCES_ALGERIA\src\api\routers\lpsme.py
+==========================================================================================
+from __future__ import annotations
+
+from typing import Any
+from uuid import uuid4
+
+from fastapi import APIRouter, Depends
+from pydantic import BaseModel, Field
+
+from src.api.dependencies.auth import get_current_user
+from src.lpsme.exporter import LPSMEGraphExporter
+from src.lpsme.models import (
+    EvidenceCitation,
+    OrganizationRecord,
+    StakeholderCategory,
+    VerificationStatus,
+)
+from src.services.orchestration import IntelligenceOrchestrator
+
+router = APIRouter(prefix="/lpsme", tags=["LPSME Intelligence"])
+
+orchestrator = IntelligenceOrchestrator()
+
+
+class DossierRequest(BaseModel):
+    org_id: str = Field(min_length=1)
+    legal_name: str = Field(min_length=1)
+    sector: str = Field(min_length=1)
+    strategic_fit: float = Field(ge=0.0, le=100.0)
+    operational_cap: float = Field(ge=0.0, le=100.0)
+    regulatory_score: float = Field(ge=0.0, le=100.0)
+    rc_number: str | None = None
+
+
+@router.post("/dossier")
+def generate_partner_dossier(
+    req: DossierRequest,
+    current_user: dict[str, Any] = Depends(get_current_user),
+):
+    submission_id = uuid4().hex
+
+    citation = EvidenceCitation(
+        citation_id=f"C-USER-{submission_id}",
+        source_code="USER_SUBMISSION",
+        source_reference=f"API-SUBMISSION:{submission_id}",
+        extraction_method="USER_SUBMISSION",
+        extracted_excerpt=(
+            "Organization information submitted through the authenticated "
+            "LPSME API. No independent official registry verification "
+            "has been performed."
+        ),
+        confidence=0.0,
+    )
+
+    org = OrganizationRecord(
+        org_id=req.org_id,
+        legal_name=req.legal_name,
+        rc_number=req.rc_number,
+        stakeholder_category=StakeholderCategory.COMMERCIAL_STAKEHOLDER,
+        verification_status=VerificationStatus.DISCOVERED,
+        citations=[citation],
+    )
+
+    dossier = orchestrator.process_partner_dossier(
+        org,
+        req.sector,
+        req.strategic_fit,
+        req.operational_cap,
+        req.regulatory_score,
+    )
+
+    return dossier.model_dump()
+
+
+@router.get("/graph/export")
+def export_graph(
+    current_user: dict[str, Any] = Depends(get_current_user),
+):
+    exporter = LPSMEGraphExporter(orchestrator.graph_engine)
+    return exporter.export_cytoscape_json()
+
+==========================================================================================
+FILE: C:\Users\HP\Documents\Codex\ACCES_ALGERIA\src\lpsme\__init__.py
+==========================================================================================
+"""LPSME Engine Package."""
+
+==========================================================================================
+FILE: C:\Users\HP\Documents\Codex\ACCES_ALGERIA\src\lpsme\dossier.py
+==========================================================================================
+from __future__ import annotations
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from src.lpsme.models import OrganizationRecord
+from src.lpsme.network import NetworkMetrics
+from src.lpsme.regulatory import RegulatoryGateAssessment
+from src.lpsme.scoring import PartnerScoreCard
+
+
+class PartnerIntelligenceDossier(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    organization: OrganizationRecord
+    scorecard: PartnerScoreCard
+    regulatory_assessment: RegulatoryGateAssessment
+    network_metrics: NetworkMetrics
+    executive_summary: str = Field(min_length=1)
+
+class LPSMEDossierBuilder:
+    """Constructs comprehensive, evidence-backed partner intelligence dossiers for ACCESS ALGERIA."""
+    def build_dossier(self, org: OrganizationRecord, scorecard: PartnerScoreCard, regulatory: RegulatoryGateAssessment, network: NetworkMetrics) -> PartnerIntelligenceDossier:
+        wilaya_str = org.wilaya if org.wilaya else "N/A"
+        summary = f"Dossier for {org.legal_name} (Wilaya: {wilaya_str}): Composite Score={scorecard.composite_score}, Regulatory Gate Decision={regulatory.decision.value}, Network Degree={network.degree}."
+        return PartnerIntelligenceDossier(organization=org, scorecard=scorecard, regulatory_assessment=regulatory, network_metrics=network, executive_summary=summary)
+
+==========================================================================================
+FILE: C:\Users\HP\Documents\Codex\ACCES_ALGERIA\src\lpsme\exporter.py
+==========================================================================================
+from __future__ import annotations
+
+import json
+
+from src.lpsme.graph import LocalPartnerGraphEngine
+
+
+class LPSMEGraphExporter:
+    """Exports LPSME graph to Cytoscape.js compatible JSON format."""
+    def __init__(self, graph: LocalPartnerGraphEngine) -> None:
+        self.graph = graph
+    def export_cytoscape_json(self) -> str:
+        elements = []
+        for n in self.graph.nodes:
+            elements.append({"data": {"id": n, "label": n}})
+        seen_edges = set()
+        for edges in self.graph.adjacency_list.values():
+            for e in edges:
+                if e.relationship_id not in seen_edges:
+                    seen_edges.add(e.relationship_id)
+                    elements.append({"data": {"id": e.relationship_id, "source": e.source_entity_id, "target": e.target_entity_id, "type": e.relationship_type, "status": e.verification_status}})
+        return json.dumps({"elements": elements}, ensure_ascii=False, indent=2)
+
+==========================================================================================
+FILE: C:\Users\HP\Documents\Codex\ACCES_ALGERIA\src\lpsme\graph.py
+==========================================================================================
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from src.lpsme.models import RelationshipClaim
+
+
+@dataclass
+class GraphEdge:
+    relationship_id: str
+    source_entity_id: str
+    target_entity_id: str
+    relationship_type: str
+    verification_status: str
+
+class LocalPartnerGraphEngine:
+    """Pure Python standard library graph engine for LPSME stakeholder networks."""
+    def __init__(self) -> None:
+        self.adjacency_list: dict[str, list[GraphEdge]] = {}
+        self.nodes: set[str] = set()
+
+    def add_relationship(self, rel: RelationshipClaim) -> None:
+        edge = GraphEdge(relationship_id=rel.relationship_id, source_entity_id=rel.source_entity_id, target_entity_id=rel.target_entity_id, relationship_type=rel.relationship_type, verification_status=rel.verification_status.value)
+        self.nodes.add(rel.source_entity_id)
+        self.nodes.add(rel.target_entity_id)
+        self.adjacency_list.setdefault(rel.source_entity_id, []).append(edge)
+        self.adjacency_list.setdefault(rel.target_entity_id, []).append(edge)
+
+    def get_neighbors(self, node_id: str) -> list[str]:
+        edges = self.adjacency_list.get(node_id, [])
+        neighbors = set()
+        for e in edges:
+            if e.source_entity_id == node_id:
+                neighbors.add(e.target_entity_id)
+            else:
+                neighbors.add(e.source_entity_id)
+        return sorted(list(neighbors))
+
+    def compute_degree_centrality(self) -> dict[str, float]:
+        total_nodes = len(self.nodes)
+        if total_nodes <= 1:
+            return {n: 1.0 for n in self.nodes}
+        centrality = {}
+        for n in self.nodes:
+            deg = len(self.get_neighbors(n))
+            centrality[n] = round(deg / (total_nodes - 1), 4)
+        return centrality
+
+==========================================================================================
+FILE: C:\Users\HP\Documents\Codex\ACCES_ALGERIA\src\lpsme\models.py
+==========================================================================================
+from __future__ import annotations
+
+from datetime import UTC, datetime, timezone
+from enum import Enum
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class VerificationStatus(str, Enum):
+    DISCOVERED = "DISCOVERED"
+    EXTRACTED = "EXTRACTED"
+    NORMALIZED = "NORMALIZED"
+    MATCHING_REVIEW = "MATCHING_REVIEW"
+    EVIDENCE_REVIEW = "EVIDENCE_REVIEW"
+    VERIFIED = "VERIFIED"
+    QUALIFIED = "QUALIFIED"
+    REJECTED = "REJECTED"
+    STALE = "STALE"
+
+class PartnerType(str, Enum):
+    INVESTOR = "INVESTOR"
+    CORPORATE_PARTNER = "CORPORATE_PARTNER"
+    DISTRIBUTOR = "DISTRIBUTOR"
+    COMMERCIAL_PARTNER = "COMMERCIAL_PARTNER"
+    STRATEGIC_PARTNER = "STRATEGIC_PARTNER"
+    OPERATIONAL_PARTNER = "OPERATIONAL_PARTNER"
+    TECHNOLOGY_PARTNER = "TECHNOLOGY_PARTNER"
+    SERVICE_PROVIDER = "SERVICE_PROVIDER"
+
+class StrategicLevel(str, Enum):
+    LEVEL_A_STRATEGIC = "LEVEL_A_STRATEGIC"
+    LEVEL_B_DEVELOPMENT = "LEVEL_B_DEVELOPMENT"
+    LEVEL_C_SUPPORTING = "LEVEL_C_SUPPORTING"
+    WATCHLIST = "WATCHLIST"
+
+class StakeholderCategory(str, Enum):
+    GOVERNMENT_INSTITUTION = "GOVERNMENT_INSTITUTION"
+    INVESTMENT_INSTITUTION = "INVESTMENT_INSTITUTION"
+    REGULATORY_INSTITUTION = "REGULATORY_INSTITUTION"
+    FINANCIAL_STAKEHOLDER = "FINANCIAL_STAKEHOLDER"
+    CORPORATE_STAKEHOLDER = "CORPORATE_STAKEHOLDER"
+    INDUSTRIAL_STAKEHOLDER = "INDUSTRIAL_STAKEHOLDER"
+    COMMERCIAL_STAKEHOLDER = "COMMERCIAL_STAKEHOLDER"
+    PROFESSIONAL_STAKEHOLDER = "PROFESSIONAL_STAKEHOLDER"
+    TECHNICAL_STAKEHOLDER = "TECHNICAL_STAKEHOLDER"
+    INFRASTRUCTURE_STAKEHOLDER = "INFRASTRUCTURE_STAKEHOLDER"
+
+class EvidenceCitation(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    citation_id: str = Field(min_length=1)
+    source_code: str = Field(min_length=1)
+    source_reference: str = Field(min_length=1)
+    retrieved_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    publication_date: str | None = None
+    extraction_method: str = Field(min_length=1)
+    extracted_excerpt: str = Field(min_length=1)
+    confidence: float = Field(ge=0.0, le=1.0)
+
+class OrganizationRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    org_id: str = Field(min_length=1)
+    legal_name: str = Field(min_length=1)
+    commercial_names: list[str] = Field(default_factory=list)
+    arabic_name: str | None = None
+    rc_number: str | None = None
+    nif_number: str | None = None
+    lei_code: str | None = None
+    nae_codes: list[str] = Field(default_factory=list)
+    wilaya: str | None = None
+    country: str = Field(default="Algeria", min_length=1)
+    partner_types: list[PartnerType] = Field(default_factory=list)
+    stakeholder_category: StakeholderCategory
+    strategic_level: StrategicLevel = StrategicLevel.WATCHLIST
+    verification_status: VerificationStatus = VerificationStatus.DISCOVERED
+    citations: list[EvidenceCitation] = Field(min_length=1)
+
+class InstitutionRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    institution_id: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+    acronym: str | None = None
+    arabic_name: str | None = None
+    category: StakeholderCategory
+    mandate_summary: str = Field(min_length=1)
+    official_portal: str | None = None
+    verification_status: VerificationStatus = VerificationStatus.VERIFIED
+    citations: list[EvidenceCitation] = Field(min_length=1)
+
+class RelationshipClaim(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    relationship_id: str = Field(min_length=1)
+    source_entity_id: str = Field(min_length=1)
+    target_entity_id: str = Field(min_length=1)
+    relationship_type: str = Field(min_length=1)
+    verification_status: VerificationStatus = VerificationStatus.EVIDENCE_REVIEW
+    citations: list[EvidenceCitation] = Field(min_length=1)
+
+class ProfessionalContactRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    contact_id: str = Field(min_length=1)
+    org_id: str = Field(min_length=1)
+    role_title: str = Field(min_length=1)
+    official_channel: str = Field(min_length=1)
+    lawful_basis: str = Field(min_length=1)
+    consent_or_public_record_ref: str = Field(min_length=1)
+
+==========================================================================================
+FILE: C:\Users\HP\Documents\Codex\ACCES_ALGERIA\src\lpsme\network.py
+==========================================================================================
+from __future__ import annotations
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from src.lpsme.graph import LocalPartnerGraphEngine
+
+
+class NetworkMetrics(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    entity_id: str = Field(min_length=1)
+    degree: int = Field(ge=0)
+    centrality_score: float = Field(ge=0.0, le=1.0)
+    connected_partners: list[str] = Field(default_factory=list)
+
+class LPSMENetworkIntelligence:
+    """Analyzes stakeholder connectivity, clustering, and network centrality for LPSME."""
+    def __init__(self, graph: LocalPartnerGraphEngine) -> None:
+        self.graph = graph
+    def analyze_entity(self, entity_id: str) -> NetworkMetrics:
+        neighbors = self.graph.get_neighbors(entity_id)
+        centrality_dict = self.graph.compute_degree_centrality()
+        cent_score = centrality_dict.get(entity_id, 0.0)
+        return NetworkMetrics(entity_id=entity_id, degree=len(neighbors), centrality_score=cent_score, connected_partners=neighbors)
+
+==========================================================================================
+FILE: C:\Users\HP\Documents\Codex\ACCES_ALGERIA\src\lpsme\normalization.py
+==========================================================================================
+from __future__ import annotations
+
+import re
+import unicodedata
+
+_LEGAL_FORMS = {"sarl", "spa", "eurl", "snc", "scs", "sca", "epic", "epe", "groupe", "group", "algerie", "algeria", "dz", "ets", "etablissement", "societe", "ste"}
+
+def normalize_arabic_text(text: str) -> str:
+    cleaned = re.sub(r"[\u064B-\u065F\u0670]", "", text)
+    cleaned = re.sub(r"[إأآا]", "ا", cleaned)
+    cleaned = cleaned.replace("ى", "ي").replace("ؤ", "ء").replace("ئ", "ء").replace("ة", "ه")
+    return " ".join(cleaned.split())
+
+def normalize_organization_name(name: str) -> str:
+    text = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode("ascii").lower()
+    if not text.strip():
+        return normalize_arabic_text(name)
+    text = re.sub(r"[^a-z0-9\s]", " ", text)
+    tokens = [t for t in text.split() if t not in _LEGAL_FORMS]
+    return " ".join(tokens) if tokens else " ".join(text.split())
+
+def normalize_registry_code(code: str | None) -> str | None:
+    if not code:
+        return None
+    cleaned = re.sub(r"[^A-Z0-9]", "", code.upper())
+    return cleaned if cleaned else None
+
+==========================================================================================
+FILE: C:\Users\HP\Documents\Codex\ACCES_ALGERIA\src\lpsme\regulatory.py
+==========================================================================================
+from __future__ import annotations
+
+from enum import Enum
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from src.lpsme.models import OrganizationRecord, PartnerType, VerificationStatus
+
+
+class GateDecision(str, Enum):
+    ELIGIBLE = "ELIGIBLE"
+    CONDITIONAL = "CONDITIONAL"
+    INELIGIBLE = "INELIGIBLE"
+
+class RegulatoryGateAssessment(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    org_id: str = Field(min_length=1)
+    sector: str = Field(min_length=1)
+    decision: GateDecision
+    passed_checks: list[str] = Field(default_factory=list)
+    blocking_reasons: list[str] = Field(default_factory=list)
+    regulatory_references: list[str] = Field(default_factory=list)
+
+class RegulatoryEligibilityEngine:
+    """Deterministic Algerian sectoral and legal eligibility gates for LPSME."""
+
+    def evaluate_partner(self, org: OrganizationRecord, sector: str, required_nae_prefixes: list[str] | None = None) -> RegulatoryGateAssessment:
+        passed: list[str] = []
+        blocks: list[str] = []
+        refs: list[str] = ["Law 22-18 Investment Law", "CNRC Commercial Registry Rules"]
+        if org.verification_status in {VerificationStatus.VERIFIED, VerificationStatus.QUALIFIED}:
+            passed.append("ENTITY_VERIFICATION_CONFIRMED")
+        else:
+            blocks.append(f"Entity status {org.verification_status.value} is not VERIFIED or QUALIFIED.")
+        if org.country.strip().lower() == "algeria" and not (org.rc_number or org.nif_number):
+            blocks.append("Missing Algerian RC or NIF registration identifier.")
+        elif org.rc_number or org.nif_number or org.lei_code:
+            passed.append("LEGAL_IDENTIFIER_PRESENT")
+        sec_lower = sector.strip().lower()
+        if "automotive" in sec_lower:
+            refs.append("Executive Decree 22-383 (Vehicle Dealerships)")
+            allowed_types = {PartnerType.DISTRIBUTOR, PartnerType.COMMERCIAL_PARTNER, PartnerType.STRATEGIC_PARTNER, PartnerType.OPERATIONAL_PARTNER}
+            if any(pt in allowed_types for pt in org.partner_types):
+                passed.append("AUTOMOTIVE_PARTNER_ROLE_VALID")
+            else:
+                blocks.append("Automotive sector requires Distributor, Commercial, Operational, or Strategic partner role.")
+        elif "tourism" in sec_lower or "hospitality" in sec_lower:
+            refs.append("Law 03-02 Coastal & Tourism Zone Regulation")
+            passed.append("TOURISM_SECTOR_BASELINE_CHECKED")
+        if required_nae_prefixes:
+            if any(any(code.startswith(pref) for pref in required_nae_prefixes) for code in org.nae_codes):
+                passed.append("NAE_ACTIVITY_CODE_MATCHED")
+            else:
+                blocks.append(f"Missing required CNRC NAE activity prefix: {required_nae_prefixes}")
+        if blocks:
+            decision = GateDecision.INELIGIBLE if org.verification_status == VerificationStatus.REJECTED or not (org.rc_number or org.nif_number or org.lei_code) else GateDecision.CONDITIONAL
+        else:
+            decision = GateDecision.ELIGIBLE
+        return RegulatoryGateAssessment(org_id=org.org_id, sector=sector, decision=decision, passed_checks=passed, blocking_reasons=blocks, regulatory_references=refs)
+
+==========================================================================================
+FILE: C:\Users\HP\Documents\Codex\ACCES_ALGERIA\src\lpsme\resolution.py
+==========================================================================================
+from __future__ import annotations
+
+from difflib import SequenceMatcher
+from enum import Enum
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from src.lpsme.models import OrganizationRecord, VerificationStatus
+from src.lpsme.normalization import normalize_organization_name, normalize_registry_code
+
+try:
+    from rapidfuzz import fuzz as _rf_fuzz
+    def _similarity(a: str, b: str) -> float:
+        return float(_rf_fuzz.token_sort_ratio(a, b)) / 100.0
+except ImportError:
+    def _similarity(a: str, b: str) -> float:
+        sa, sb = " ".join(sorted(a.split())), " ".join(sorted(b.split()))
+        return SequenceMatcher(None, sa, sb).ratio()
+
+class ResolutionDecision(str, Enum):
+    EXACT_IDENTIFIER_MATCH = "EXACT_IDENTIFIER_MATCH"
+    QUARANTINE_HUMAN_REVIEW = "QUARANTINE_HUMAN_REVIEW"
+    DISTINCT_ENTITIES = "DISTINCT_ENTITIES"
+
+class EntityMatchCandidate(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    left_org_id: str = Field(min_length=1)
+    right_org_id: str = Field(min_length=1)
+    similarity_score: float = Field(ge=0.0, le=1.0)
+    matched_on: str = Field(min_length=1)
+    decision: ResolutionDecision
+    resulting_status: VerificationStatus
+
+class EntityResolutionEngine:
+    """Deterministic + probabilistic entity resolution with strict no-auto-merge quarantine."""
+
+    def __init__(self, quarantine_threshold: float = 0.78) -> None:
+        self.quarantine_threshold = quarantine_threshold
+
+    def compare_organizations(self, left: OrganizationRecord, right: OrganizationRecord) -> EntityMatchCandidate:
+        l_rc, r_rc = normalize_registry_code(left.rc_number), normalize_registry_code(right.rc_number)
+        if l_rc and r_rc and l_rc == r_rc:
+            return EntityMatchCandidate(left_org_id=left.org_id, right_org_id=right.org_id, similarity_score=1.0, matched_on="rc_number", decision=ResolutionDecision.EXACT_IDENTIFIER_MATCH, resulting_status=VerificationStatus.NORMALIZED)
+        l_nif, r_nif = normalize_registry_code(left.nif_number), normalize_registry_code(right.nif_number)
+        if l_nif and r_nif and l_nif == r_nif:
+            return EntityMatchCandidate(left_org_id=left.org_id, right_org_id=right.org_id, similarity_score=1.0, matched_on="nif_number", decision=ResolutionDecision.EXACT_IDENTIFIER_MATCH, resulting_status=VerificationStatus.NORMALIZED)
+        l_lei, r_lei = normalize_registry_code(left.lei_code), normalize_registry_code(right.lei_code)
+        if l_lei and r_lei and l_lei == r_lei:
+            return EntityMatchCandidate(left_org_id=left.org_id, right_org_id=right.org_id, similarity_score=1.0, matched_on="lei_code", decision=ResolutionDecision.EXACT_IDENTIFIER_MATCH, resulting_status=VerificationStatus.NORMALIZED)
+        n_left = normalize_organization_name(left.legal_name)
+        n_right = normalize_organization_name(right.legal_name)
+        score = round(_similarity(n_left, n_right), 4)
+        if left.wilaya and right.wilaya and left.wilaya.strip().lower() == right.wilaya.strip().lower():
+            score = min(1.0, round(score + 0.05, 4))
+        if score >= self.quarantine_threshold:
+            return EntityMatchCandidate(left_org_id=left.org_id, right_org_id=right.org_id, similarity_score=score, matched_on="fuzzy_name_wilaya", decision=ResolutionDecision.QUARANTINE_HUMAN_REVIEW, resulting_status=VerificationStatus.MATCHING_REVIEW)
+        return EntityMatchCandidate(left_org_id=left.org_id, right_org_id=right.org_id, similarity_score=score, matched_on="fuzzy_name_wilaya", decision=ResolutionDecision.DISTINCT_ENTITIES, resulting_status=VerificationStatus.NORMALIZED)
+
+==========================================================================================
+FILE: C:\Users\HP\Documents\Codex\ACCES_ALGERIA\src\lpsme\scoring.py
+==========================================================================================
+from __future__ import annotations
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from src.lpsme.models import OrganizationRecord
+
+
+class PartnerScoreCard(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    org_id: str = Field(min_length=1)
+    strategic_fit_score: float = Field(ge=0.0, le=100.0)
+    operational_capability_score: float = Field(ge=0.0, le=100.0)
+    evidence_confidence_score: float = Field(ge=0.0, le=1.0)
+    regulatory_compliance_score: float = Field(ge=0.0, le=100.0)
+    composite_score: float = Field(ge=0.0, le=100.0)
+    scoring_rationale: str = Field(min_length=1)
+
+class LPSMEIndependentScorer:
+    """Decoupled, evidence-driven partner scoring engine for LPSME (Strictly separate from Model B)."""
+    def compute_score(self, org: OrganizationRecord, strategic_fit: float, operational_cap: float, regulatory_score: float) -> PartnerScoreCard:
+        max_conf = max((c.confidence for c in org.citations), default=0.5)
+        composite = round((
+            (strategic_fit * 0.35) +
+            (operational_cap * 0.30) +
+            (regulatory_score * 0.25) +
+            (max_conf * 100.0 * 0.10)
+        ), 2)
+        rationale = f"Score computed for {org.legal_name}: Strategic Fit={strategic_fit}, Operational={operational_cap}, Regulatory={regulatory_score}, Max Evidence Conf={max_conf}"
+        return PartnerScoreCard(org_id=org.org_id, strategic_fit_score=float(strategic_fit), operational_capability_score=float(operational_cap), evidence_confidence_score=float(max_conf), regulatory_compliance_score=float(regulatory_score), composite_score=composite, scoring_rationale=rationale)
+
+==========================================================================================
+FILE: C:\Users\HP\Documents\Codex\ACCES_ALGERIA\src\lpsme\sources.py
+==========================================================================================
+from __future__ import annotations
+
+from enum import Enum
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class SourceAuthorityTier(str, Enum):
+    OFFICIAL_ALGERIAN_PRIMARY = "OFFICIAL_ALGERIAN_PRIMARY"
+    INTERNATIONAL_REGISTRY = "INTERNATIONAL_REGISTRY"
+    CORPORATE_PRIMARY = "CORPORATE_PRIMARY"
+    SECONDARY_DIRECTORY = "SECONDARY_DIRECTORY"
+
+class OfficialSourceSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    source_code: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+    tier: SourceAuthorityTier
+    portal_url: str = Field(min_length=1)
+    requires_subscription: bool = False
+    establishes_legal_identity: bool = False
+    notes: str = Field(min_length=1)
+
+ALGERIAN_OFFICIAL_SOURCES: dict[str, OfficialSourceSpec] = {
+    "AAPI_BOURSE": OfficialSourceSpec(source_code="AAPI_BOURSE", name="AAPI Bourse de Partenariat", tier=SourceAuthorityTier.OFFICIAL_ALGERIAN_PRIMARY, portal_url="https://aapi.dz", establishes_legal_identity=False, notes="Official partnership matchmaking and investment opportunity channel."),
+    "CNRC_SIDJILCOM": OfficialSourceSpec(source_code="CNRC_SIDJILCOM", name="CNRC / Sidjilcom Portal", tier=SourceAuthorityTier.OFFICIAL_ALGERIAN_PRIMARY, portal_url="https://sidjilcom.cnrc.dz", requires_subscription=True, establishes_legal_identity=True, notes="Primary legal identity, NAE activity codes, and commercial registry."),
+    "CACI_ELMOUCHIR": OfficialSourceSpec(source_code="CACI_ELMOUCHIR", name="CACI El Mouchir Directory", tier=SourceAuthorityTier.OFFICIAL_ALGERIAN_PRIMARY, portal_url="https://elmouchir.caci.dz", requires_subscription=True, establishes_legal_identity=False, notes="Trilingual (AR/FR/EN) chamber directory covering ~700 activities."),
+    "COSOB_ISSUERS": OfficialSourceSpec(source_code="COSOB_ISSUERS", name="COSOB Listed Issuers Directory", tier=SourceAuthorityTier.OFFICIAL_ALGERIAN_PRIMARY, portal_url="https://www.cosob.dz", establishes_legal_identity=True, notes="Publicly listed Algerian corporate issuers and financial entities."),
+    "JORADP": OfficialSourceSpec(source_code="JORADP", name="Journal Officiel de la Republique Algerienne", tier=SourceAuthorityTier.OFFICIAL_ALGERIAN_PRIMARY, portal_url="https://www.joradp.dz", establishes_legal_identity=True, notes="Official decrees, approvals, and regulatory decisions."),
+    "GLEIF_LEI": OfficialSourceSpec(source_code="GLEIF_LEI", name="Global Legal Entity Identifier Foundation", tier=SourceAuthorityTier.INTERNATIONAL_REGISTRY, portal_url="https://api.gleif.org", establishes_legal_identity=True, notes="International parent-child corporate structure and LEI verification."),
+    "OPENCORPORATES": OfficialSourceSpec(source_code="OPENCORPORATES", name="OpenCorporates REST API", tier=SourceAuthorityTier.INTERNATIONAL_REGISTRY, portal_url="https://api.opencorporates.com", requires_subscription=True, establishes_legal_identity=False, notes="Global corporate enrichment; Algerian coverage requires explicit validation.")
+}
+
+==========================================================================================
+FILE: C:\Users\HP\Documents\Codex\ACCES_ALGERIA\src\lpsme\storage.py
+==========================================================================================
+from __future__ import annotations
+
+import duckdb
+
+from src.lpsme.models import (
+    InstitutionRecord,
+    OrganizationRecord,
+    ProfessionalContactRecord,
+    RelationshipClaim,
+)
+
+
+class LPSMEStorage:
+    """DuckDB storage isolating corporate intelligence from Law 25-11 personal contacts."""
+
+    def __init__(self, db_path: str = ":memory:") -> None:
+        self.conn = duckdb.connect(db_path)
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        self.conn.execute("CREATE TABLE IF NOT EXISTS lpsme_organizations (org_id VARCHAR PRIMARY KEY, legal_name VARCHAR NOT NULL, rc_number VARCHAR, nif_number VARCHAR, lei_code VARCHAR, wilaya VARCHAR, country VARCHAR NOT NULL, stakeholder_category VARCHAR NOT NULL, strategic_level VARCHAR NOT NULL, verification_status VARCHAR NOT NULL, payload_json VARCHAR NOT NULL)")
+        self.conn.execute("CREATE TABLE IF NOT EXISTS lpsme_institutions (institution_id VARCHAR PRIMARY KEY, name VARCHAR NOT NULL, acronym VARCHAR, category VARCHAR NOT NULL, verification_status VARCHAR NOT NULL, payload_json VARCHAR NOT NULL)")
+        self.conn.execute("CREATE TABLE IF NOT EXISTS lpsme_relationships (relationship_id VARCHAR PRIMARY KEY, source_entity_id VARCHAR NOT NULL, target_entity_id VARCHAR NOT NULL, relationship_type VARCHAR NOT NULL, verification_status VARCHAR NOT NULL, payload_json VARCHAR NOT NULL)")
+        self.conn.execute("CREATE TABLE IF NOT EXISTS lpsme_restricted_contacts (contact_id VARCHAR PRIMARY KEY, org_id VARCHAR NOT NULL, lawful_basis VARCHAR NOT NULL, payload_json VARCHAR NOT NULL)")
+
+    def upsert_organization(self, org: OrganizationRecord) -> None:
+        self.conn.execute("INSERT OR REPLACE INTO lpsme_organizations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [org.org_id, org.legal_name, org.rc_number, org.nif_number, org.lei_code, org.wilaya, org.country, org.stakeholder_category.value, org.strategic_level.value, org.verification_status.value, org.model_dump_json()])
+
+    def upsert_institution(self, inst: InstitutionRecord) -> None:
+        self.conn.execute("INSERT OR REPLACE INTO lpsme_institutions VALUES (?, ?, ?, ?, ?, ?)", [inst.institution_id, inst.name, inst.acronym, inst.category.value, inst.verification_status.value, inst.model_dump_json()])
+
+    def upsert_relationship(self, rel: RelationshipClaim) -> None:
+        self.conn.execute("INSERT OR REPLACE INTO lpsme_relationships VALUES (?, ?, ?, ?, ?, ?)", [rel.relationship_id, rel.source_entity_id, rel.target_entity_id, rel.relationship_type, rel.verification_status.value, rel.model_dump_json()])
+
+    def store_restricted_contact(self, contact: ProfessionalContactRecord) -> None:
+        self.conn.execute("INSERT OR REPLACE INTO lpsme_restricted_contacts VALUES (?, ?, ?, ?)", [contact.contact_id, contact.org_id, contact.lawful_basis, contact.model_dump_json()])
+
+    def get_organization(self, org_id: str) -> OrganizationRecord | None:
+        row = self.conn.execute("SELECT payload_json FROM lpsme_organizations WHERE org_id = ?", [org_id]).fetchone()
+        return OrganizationRecord.model_validate_json(row[0]) if row else None
+
+    def count_records(self) -> dict[str, int]:
+        return {k: int((self.conn.execute(f"SELECT COUNT(*) FROM lpsme_{k}").fetchone() or (0,))[0]) for k in ("organizations", "institutions", "relationships", "restricted_contacts")}
+
+==========================================================================================
+FILE: C:\Users\HP\Documents\Codex\ACCES_ALGERIA\src\lpsme\verification.py
+==========================================================================================
+from __future__ import annotations
+
+import math
+import re
+from typing import ClassVar
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from src.lpsme.models import (
+    OrganizationRecord,
+    RelationshipClaim,
+    VerificationStatus,
+)
+from src.lpsme.sources import (
+    ALGERIAN_OFFICIAL_SOURCES,
+    SourceAuthorityTier,
+)
+
+
+class VerificationOutcome(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    entity_id: str = Field(min_length=1)
+    previous_status: VerificationStatus
+    approved_status: VerificationStatus
+    has_legal_identity_source: bool
+    max_confidence: float = Field(ge=0.0, le=1.0)
+    reason: str = Field(min_length=1)
+
+
+class EvidenceVerificationGate:
+    """Enforce evidence-backed verification before promoting organizations."""
+
+    IDENTIFIER_SOURCE_MAP: ClassVar[dict[str, tuple[str, ...]]] = {
+        "CNRC_SIDJILCOM": ("rc_number", "nif_number"),
+        "GLEIF_LEI": ("lei_code",),
+    }
+
+    APPROVED_REGISTRY_METHODS: ClassVar[frozenset[str]] = frozenset({
+        "OFFICIAL_REGISTRY_LOOKUP",
+    })
+
+    def __init__(self, min_confidence: float = 0.85) -> None:
+        if (
+            isinstance(min_confidence, bool)
+            or not isinstance(min_confidence, (int, float))
+            or not math.isfinite(min_confidence)
+            or not 0.0 <= min_confidence <= 1.0
+        ):
+            raise ValueError("min_confidence must be between 0.0 and 1.0.")
+
+        self.min_confidence = float(min_confidence)
+
+    @staticmethod
+    def _normalize_identifier(value: str) -> str:
+        return re.sub(r"[^A-Z0-9]", "", value.upper())
+
+    def _matches_registered_identifier(
+        self,
+        org: OrganizationRecord,
+        source_code: str,
+        source_reference: str,
+    ) -> bool:
+        identifier_fields = self.IDENTIFIER_SOURCE_MAP.get(source_code, ())
+        normalized_reference = self._normalize_identifier(source_reference)
+
+        if not normalized_reference:
+            return False
+
+        for field_name in identifier_fields:
+            identifier = getattr(org, field_name)
+
+            if not identifier:
+                continue
+
+            normalized_identifier = self._normalize_identifier(identifier)
+
+            if (
+                normalized_reference == normalized_identifier
+                or normalized_reference.endswith(normalized_identifier)
+            ):
+                return True
+
+        return False
+
+    def _qualifying_legal_citations(
+        self,
+        org: OrganizationRecord,
+    ) -> list:
+        qualifying = []
+
+        for citation in org.citations:
+            source = ALGERIAN_OFFICIAL_SOURCES.get(citation.source_code)
+
+            if source is None:
+                continue
+
+            if not source.establishes_legal_identity:
+                continue
+
+            if source.tier not in {
+                SourceAuthorityTier.OFFICIAL_ALGERIAN_PRIMARY,
+                SourceAuthorityTier.INTERNATIONAL_REGISTRY,
+            }:
+                continue
+
+            if citation.extraction_method not in self.APPROVED_REGISTRY_METHODS:
+                continue
+
+            if not self._matches_registered_identifier(
+                org,
+                citation.source_code,
+                citation.source_reference,
+            ):
+                continue
+
+            qualifying.append(citation)
+
+        return qualifying
+
+    def evaluate_organization(
+        self,
+        org: OrganizationRecord,
+        *,
+        has_unresolved_conflicts: bool = False,
+    ) -> VerificationOutcome:
+        qualifying_citations = self._qualifying_legal_citations(org)
+
+        max_confidence = max(
+            (citation.confidence for citation in qualifying_citations),
+            default=0.0,
+        )
+
+        has_legal_source = bool(qualifying_citations)
+
+        if org.verification_status == VerificationStatus.REJECTED:
+            return VerificationOutcome(
+                entity_id=org.org_id,
+                previous_status=org.verification_status,
+                approved_status=VerificationStatus.REJECTED,
+                has_legal_identity_source=has_legal_source,
+                max_confidence=max_confidence,
+                reason="Rejected organizations cannot be automatically promoted.",
+            )
+
+        if has_unresolved_conflicts:
+            return VerificationOutcome(
+                entity_id=org.org_id,
+                previous_status=org.verification_status,
+                approved_status=VerificationStatus.EVIDENCE_REVIEW,
+                has_legal_identity_source=has_legal_source,
+                max_confidence=max_confidence,
+                reason="Unresolved source conflict requires human evidence review.",
+            )
+
+        if has_legal_source and max_confidence >= self.min_confidence:
+            return VerificationOutcome(
+                entity_id=org.org_id,
+                previous_status=org.verification_status,
+                approved_status=VerificationStatus.VERIFIED,
+                has_legal_identity_source=True,
+                max_confidence=max_confidence,
+                reason=(
+                    "Legal identity evidence passed source authority, "
+                    "extraction method, identifier matching, and confidence checks."
+                ),
+            )
+
+        return VerificationOutcome(
+            entity_id=org.org_id,
+            previous_status=org.verification_status,
+            approved_status=VerificationStatus.EVIDENCE_REVIEW,
+            has_legal_identity_source=has_legal_source,
+            max_confidence=max_confidence,
+            reason=(
+                "Insufficient qualifying legal identity evidence; "
+                "the organization remains under evidence review."
+            ),
+        )
+
+    def evaluate_relationship(
+        self,
+        rel: RelationshipClaim,
+    ) -> VerificationOutcome:
+        qualifying_citations = []
+
+        for citation in rel.citations:
+            source = ALGERIAN_OFFICIAL_SOURCES.get(citation.source_code)
+
+            if source is None:
+                continue
+
+            if source.tier == SourceAuthorityTier.SECONDARY_DIRECTORY:
+                continue
+
+            if citation.extraction_method in {
+                "AI_EXTRACTION",
+                "USER_SUBMISSION",
+            }:
+                continue
+
+            qualifying_citations.append(citation)
+
+        max_confidence = max(
+            (citation.confidence for citation in qualifying_citations),
+            default=0.0,
+        )
+
+        verified = (
+            bool(qualifying_citations)
+            and max_confidence >= self.min_confidence
+        )
+
+        return VerificationOutcome(
+            entity_id=rel.relationship_id,
+            previous_status=rel.verification_status,
+            approved_status=(
+                VerificationStatus.VERIFIED
+                if verified
+                else VerificationStatus.EVIDENCE_REVIEW
+            ),
+            # Relationship evidence does not establish legal identity.
+            has_legal_identity_source=False,
+            max_confidence=max_confidence,
+            reason=(
+                "Relationship supported by qualifying documentary evidence."
+                if verified
+                else "Relationship evidence is insufficient or unqualified."
+            ),
+        )
+
+==========================================================================================
+FILE: C:\Users\HP\Documents\Codex\ACCES_ALGERIA\src\persistence\auth_store.py
+==========================================================================================
+from __future__ import annotations
+
+import secrets
+import uuid
+from pathlib import Path
+from typing import Any
+
+import duckdb
+from argon2 import PasswordHasher
+from argon2.exceptions import (
+    InvalidHashError,
+    VerificationError,
+    VerifyMismatchError,
+)
+
+from src.api.core.config import settings
+
+
+class AuthStore:
+    """Persistent authentication storage backed by DuckDB."""
+
+    _password_hasher = PasswordHasher()
+    _dummy_password = secrets.token_urlsafe(32)
+    _dummy_password_hash = _password_hasher.hash(_dummy_password)
+    def __init__(self, db_path: str | None = None) -> None:
+        self.db_path = str(db_path or settings.auth_database_path)
+
+        if self.db_path != ":memory:":
+            Path(self.db_path).parent.mkdir(
+                parents=True,
+                exist_ok=True,
+            )
+
+        self._initialize_schema()
+
+    def _get_connection(self) -> duckdb.DuckDBPyConnection:
+        return duckdb.connect(self.db_path)
+
+    def _initialize_schema(self) -> None:
+        conn = self._get_connection()
+
+        try:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS users (
+                    user_id VARCHAR PRIMARY KEY,
+                    email VARCHAR NOT NULL UNIQUE,
+                    password_hash VARCHAR NOT NULL,
+                    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                    permissions_version INTEGER NOT NULL DEFAULT 1,
+                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS sessions (
+                    session_id VARCHAR PRIMARY KEY,
+                    user_id VARCHAR NOT NULL,
+                    expires_at TIMESTAMP NOT NULL,
+                    revoked_at TIMESTAMP,
+                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_users_email
+                ON users(email)
+            """)
+
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_sessions_user_id
+                ON sessions(user_id)
+            """)
+
+        finally:
+            conn.close()
+
+    @staticmethod
+    def normalize_email(email: str) -> str:
+        return email.strip().casefold()
+
+    @staticmethod
+    def _row_to_dict(
+        conn: duckdb.DuckDBPyConnection,
+        row: tuple[Any, ...] | None,
+    ) -> dict[str, Any] | None:
+        if row is None:
+            return None
+
+        columns = [item[0] for item in conn.description]
+        return dict(zip(columns, row, strict=True))
+
+    def create_user(
+        self,
+        email: str,
+        password: str,
+    ) -> dict[str, Any]:
+        normalized_email = self.normalize_email(email)
+
+        if not normalized_email:
+            raise ValueError("Email cannot be empty.")
+
+        if not password:
+            raise ValueError("Password cannot be empty.")
+
+        password_hash = self._password_hasher.hash(password)
+        user_id = str(uuid.uuid4())
+
+        conn = self._get_connection()
+
+        try:
+            conn.execute(
+                """
+                INSERT INTO users (
+                    user_id,
+                    email,
+                    password_hash,
+                    is_active,
+                    permissions_version
+                )
+                VALUES (?, ?, ?, TRUE, 1)
+                """,
+                [user_id, normalized_email, password_hash],
+            )
+        finally:
+            conn.close()
+
+        user = self.get_user_by_email(normalized_email)
+
+        if user is None:
+            raise RuntimeError("User creation could not be verified.")
+
+        return user
+
+    def get_user_by_email(
+        self,
+        email: str,
+    ) -> dict[str, Any] | None:
+        normalized_email = self.normalize_email(email)
+
+        conn = self._get_connection()
+
+        try:
+            row = conn.execute(
+                """
+                SELECT
+                    user_id,
+                    email,
+                    is_active,
+                    permissions_version,
+                    created_at
+                FROM users
+                WHERE email = ?
+                """,
+                [normalized_email],
+            ).fetchone()
+
+            return self._row_to_dict(conn, row)
+
+        finally:
+            conn.close()
+
+    def get_user_by_id(
+        self,
+        user_id: str,
+    ) -> dict[str, Any] | None:
+        conn = self._get_connection()
+
+        try:
+            row = conn.execute(
+                """
+                SELECT
+                    user_id,
+                    email,
+                    is_active,
+                    permissions_version,
+                    created_at
+                FROM users
+                WHERE user_id = ?
+                """,
+                [user_id],
+            ).fetchone()
+
+            return self._row_to_dict(conn, row)
+
+        finally:
+            conn.close()
+
+    def verify_user_password(
+         self,
+        email: str,
+        password: str,
+    ) -> bool:
+        normalized_email = self.normalize_email(email)
+
+        conn = self._get_connection()
+
+        try:
+            row = conn.execute(
+                """
+                SELECT password_hash
+                FROM users
+                WHERE email = ?
+                """,
+                [normalized_email],
+            ).fetchone()
+
+        finally:
+             conn.close()
+
+        if row is None:
+            self._verify_dummy_password(password)
+            return False
+
+        stored_hash = row[0]
+
+        try:
+            verified = self._password_hasher.verify(
+                stored_hash,
+                password,
+            )
+        except VerifyMismatchError:
+            return False
+        except (VerificationError, InvalidHashError):
+            self._verify_dummy_password(password)
+            return False
+
+        if not verified:
+            return False
+
+        if self._password_hasher.check_needs_rehash(stored_hash):
+            updated_hash = self._password_hasher.hash(password)
+
+            conn = self._get_connection()
+
+            try:
+                conn.execute(
+                    """
+                    UPDATE users
+                    SET password_hash = ?
+                    WHERE email = ?
+                      AND password_hash = ?
+                    """,
+                    [
+                        updated_hash,
+                        normalized_email,
+                        stored_hash,
+                    ],
+                )
+
+            finally:
+                conn.close()
+
+        return True
+
+    def _verify_dummy_password(self, password: str) -> None:
+        try:
+            self._password_hasher.verify(
+                self._dummy_password_hash,
+                password,
+            )
+        except (
+            VerifyMismatchError,
+            VerificationError,
+            InvalidHashError,
+        ):
+            pass
+
+    def create_session(
+        self,
+        user_id: str,
+        expires_at: str,
+    ) -> str:
+        session_id = str(uuid.uuid4())
+
+        conn = self._get_connection()
+
+        try:
+            user = conn.execute(
+                """
+                SELECT user_id
+                FROM users
+                WHERE user_id = ?
+                  AND is_active = TRUE
+                """,
+                [user_id],
+            ).fetchone()
+
+            if user is None:
+                raise ValueError("Cannot create session for inactive or missing user.")
+
+            conn.execute(
+                """
+                INSERT INTO sessions (
+                    session_id,
+                    user_id,
+                    expires_at
+                )
+                VALUES (?, ?, CAST(? AS TIMESTAMP))
+                """,
+                [session_id, user_id, expires_at],
+            )
+
+        finally:
+            conn.close()
+
+        return session_id
+
+    def get_session(
+        self,
+        session_id: str,
+    ) -> dict[str, Any] | None:
+        conn = self._get_connection()
+
+        try:
+            row = conn.execute(
+                """
+                SELECT
+                    session_id,
+                    user_id,
+                    expires_at,
+                    revoked_at,
+                    created_at
+                FROM sessions
+                WHERE session_id = ?
+                """,
+                [session_id],
+            ).fetchone()
+
+            return self._row_to_dict(conn, row)
+
+        finally:
+            conn.close()
+
+    def revoke_session(self, session_id: str) -> None:
+        conn = self._get_connection()
+
+        try:
+            conn.execute(
+                """
+                UPDATE sessions
+                SET revoked_at = CURRENT_TIMESTAMP
+                WHERE session_id = ?
+                  AND revoked_at IS NULL
+                """,
+                [session_id],
+            )
+
+        finally:
+            conn.close()
+
+    def update_permissions_version(
+        self,
+        user_id: str,
+        version: int,
+    ) -> None:
+        if isinstance(version, bool) or version < 1:
+            raise ValueError("Permissions version must be a positive integer.")
+
+        conn = self._get_connection()
+
+        try:
+            conn.execute(
+                """
+                UPDATE users
+                SET permissions_version = ?
+                WHERE user_id = ?
+                """,
+                [version, user_id],
+            )
+
+        finally:
+            conn.close()
+
+
+==========================================================================================
+FILE: C:\Users\HP\Documents\Codex\ACCES_ALGERIA\src\persistence\workspace_store.py
+==========================================================================================
+
+from __future__ import annotations
+
+import uuid
+from pathlib import Path
+from typing import Any
+
+import duckdb
+
+from src.api.core.config import settings
+
+
+class WorkspaceStore:
+    """Persistent workspace and membership storage backed by DuckDB."""
+
+    ROLES = frozenset({"OWNER", "ADMIN", "ANALYST", "VIEWER"})
+    ASSIGNABLE_ROLES = frozenset({"ADMIN", "ANALYST", "VIEWER"})
+
+    def __init__(self, db_path: str | None = None) -> None:
+        self.db_path = str(db_path or settings.auth_database_path)
+
+        if self.db_path != ":memory:":
+            Path(self.db_path).parent.mkdir(
+                parents=True,
+                exist_ok=True,
+            )
+
+        self._initialize_schema()
+
+    def _get_connection(self) -> duckdb.DuckDBPyConnection:
+        return duckdb.connect(self.db_path)
+
+    def _initialize_schema(self) -> None:
+        conn = self._get_connection()
+
+        try:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS workspaces (
+                    workspace_id VARCHAR PRIMARY KEY,
+                    name VARCHAR NOT NULL,
+                    slug VARCHAR NOT NULL UNIQUE,
+                    created_by VARCHAR NOT NULL,
+                    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS workspace_memberships (
+                    workspace_id VARCHAR NOT NULL,
+                    user_id VARCHAR NOT NULL,
+                    role VARCHAR NOT NULL
+                        CHECK (role IN ('OWNER', 'ADMIN', 'ANALYST', 'VIEWER')),
+                    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (workspace_id, user_id)
+                )
+            """)
+
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_workspace_members_user
+                ON workspace_memberships(user_id)
+            """)
+
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_workspace_members_workspace
+                ON workspace_memberships(workspace_id)
+            """)
+
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _fetch_dict(
+        conn: duckdb.DuckDBPyConnection,
+        row: tuple[Any, ...] | None,
+    ) -> dict[str, Any] | None:
+        if row is None:
+            return None
+
+        columns = [item[0] for item in conn.description]
+        return dict(zip(columns, row, strict=True))
+
+    @staticmethod
+    def _validate_text(value: str, field: str) -> str:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{field} must be a non-empty string.")
+        return value.strip()
+
+    @classmethod
+    def _validate_role(cls, role: str) -> str:
+        normalized = cls._validate_text(role, "role").upper()
+
+        if normalized not in cls.ROLES:
+            raise ValueError("Unsupported workspace role.")
+
+        return normalized
+
+    @staticmethod
+    def _bump_permissions_version(
+        conn: duckdb.DuckDBPyConnection,
+        user_id: str,
+    ) -> None:
+        conn.execute(
+            """
+            UPDATE users
+            SET permissions_version = permissions_version + 1
+            WHERE user_id = ?
+            """,
+            [user_id],
+        )
+
+    def create_workspace(
+        self,
+        name: str,
+        slug: str,
+        owner_user_id: str,
+    ) -> dict[str, Any]:
+        name = self._validate_text(name, "name")
+        slug = self._validate_text(slug, "slug").casefold()
+        owner_user_id = self._validate_text(
+            owner_user_id,
+            "owner_user_id",
+        )
+
+        if any(char.isspace() for char in slug):
+            raise ValueError("Workspace slug cannot contain whitespace.")
+
+        workspace_id = str(uuid.uuid4())
+        conn = self._get_connection()
+
+        try:
+            conn.execute("BEGIN TRANSACTION")
+
+            user = conn.execute(
+                """
+                SELECT user_id
+                FROM users
+                WHERE user_id = ?
+                  AND is_active = TRUE
+                """,
+                [owner_user_id],
+            ).fetchone()
+
+            if user is None:
+                raise ValueError("Workspace owner is not an active user.")
+
+            conn.execute(
+                """
+                INSERT INTO workspaces (
+                    workspace_id,
+                    name,
+                    slug,
+                    created_by
+                )
+                VALUES (?, ?, ?, ?)
+                """,
+                [workspace_id, name, slug, owner_user_id],
+            )
+
+            conn.execute(
+                """
+                INSERT INTO workspace_memberships (
+                    workspace_id,
+                    user_id,
+                    role,
+                    is_active
+                )
+                VALUES (?, ?, 'OWNER', TRUE)
+                """,
+                [workspace_id, owner_user_id],
+            )
+
+            self._bump_permissions_version(conn, owner_user_id)
+            conn.execute("COMMIT")
+
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+        finally:
+            conn.close()
+
+        workspace = self.get_workspace(workspace_id)
+
+        if workspace is None:
+            raise RuntimeError("Workspace creation could not be verified.")
+
+        return workspace
+
+    def get_workspace(
+        self,
+        workspace_id: str,
+    ) -> dict[str, Any] | None:
+        conn = self._get_connection()
+
+        try:
+            row = conn.execute(
+                """
+                SELECT
+                    workspace_id,
+                    name,
+                    slug,
+                    created_by,
+                    is_active,
+                    created_at
+                FROM workspaces
+                WHERE workspace_id = ?
+                """,
+                [workspace_id],
+            ).fetchone()
+
+            return self._fetch_dict(conn, row)
+
+        finally:
+            conn.close()
+
+    def get_membership(
+        self,
+        workspace_id: str,
+        user_id: str,
+    ) -> dict[str, Any] | None:
+        conn = self._get_connection()
+
+        try:
+            row = conn.execute(
+                """
+                SELECT
+                    workspace_id,
+                    user_id,
+                    role,
+                    is_active,
+                    created_at,
+                    updated_at
+                FROM workspace_memberships
+                WHERE workspace_id = ?
+                  AND user_id = ?
+                  AND is_active = TRUE
+                """,
+                [workspace_id, user_id],
+            ).fetchone()
+
+            return self._fetch_dict(conn, row)
+
+        finally:
+            conn.close()
+
+    def add_member(
+        self,
+        workspace_id: str,
+        user_id: str,
+        role: str,
+    ) -> dict[str, Any]:
+        role = self._validate_role(role)
+
+        if role not in self.ASSIGNABLE_ROLES:
+            raise ValueError(
+                "OWNER role can only be assigned during workspace creation."
+            )
+
+        conn = self._get_connection()
+
+        try:
+            conn.execute("BEGIN TRANSACTION")
+
+            workspace = conn.execute(
+                """
+                SELECT workspace_id
+                FROM workspaces
+                WHERE workspace_id = ?
+                  AND is_active = TRUE
+                """,
+                [workspace_id],
+            ).fetchone()
+
+            if workspace is None:
+                raise ValueError("Workspace does not exist or is inactive.")
+
+            user = conn.execute(
+                """
+                SELECT user_id
+                FROM users
+                WHERE user_id = ?
+                  AND is_active = TRUE
+                """,
+                [user_id],
+            ).fetchone()
+
+            if user is None:
+                raise ValueError("Member is not an active user.")
+
+            existing = conn.execute(
+                """
+                SELECT is_active
+                FROM workspace_memberships
+                WHERE workspace_id = ?
+                  AND user_id = ?
+                """,
+                [workspace_id, user_id],
+            ).fetchone()
+
+            if existing is not None and existing[0]:
+                raise ValueError("User is already an active workspace member.")
+
+            if existing is None:
+                conn.execute(
+                    """
+                    INSERT INTO workspace_memberships (
+                        workspace_id,
+                        user_id,
+                        role
+                    )
+                    VALUES (?, ?, ?)
+                    """,
+                    [workspace_id, user_id, role],
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE workspace_memberships
+                    SET role = ?,
+                        is_active = TRUE,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE workspace_id = ?
+                      AND user_id = ?
+                    """,
+                    [role, workspace_id, user_id],
+                )
+
+            self._bump_permissions_version(conn, user_id)
+            conn.execute("COMMIT")
+
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+        finally:
+            conn.close()
+
+        membership = self.get_membership(workspace_id, user_id)
+
+        if membership is None:
+            raise RuntimeError("Membership creation could not be verified.")
+
+        return membership
+
+    def update_member_role(
+        self,
+        workspace_id: str,
+        user_id: str,
+        new_role: str,
+    ) -> None:
+        new_role = self._validate_role(new_role)
+
+        if new_role == "OWNER":
+            raise ValueError(
+                "OWNER role cannot be assigned through role updates."
+            )
+
+        conn = self._get_connection()
+
+        try:
+            conn.execute("BEGIN TRANSACTION")
+
+            member = conn.execute(
+                """
+                SELECT role
+                FROM workspace_memberships
+                WHERE workspace_id = ?
+                  AND user_id = ?
+                  AND is_active = TRUE
+                """,
+                [workspace_id, user_id],
+            ).fetchone()
+
+            if member is None:
+                raise ValueError("Active workspace membership not found.")
+
+            old_role = member[0]
+
+            if old_role == "OWNER":
+                owner_count = conn.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM workspace_memberships
+                    WHERE workspace_id = ?
+                      AND role = 'OWNER'
+                      AND is_active = TRUE
+                    """,
+                    [workspace_id],
+                ).fetchone()[0]
+
+                if owner_count <= 1:
+                    raise ValueError(
+                        "The last workspace owner cannot be demoted."
+                    )
+
+            conn.execute(
+                """
+                UPDATE workspace_memberships
+                SET role = ?,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE workspace_id = ?
+                  AND user_id = ?
+                """,
+                [new_role, workspace_id, user_id],
+            )
+
+            self._bump_permissions_version(conn, user_id)
+            conn.execute("COMMIT")
+
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+        finally:
+            conn.close()
+
+    def deactivate_member(
+        self,
+        workspace_id: str,
+        user_id: str,
+    ) -> None:
+        conn = self._get_connection()
+
+        try:
+            conn.execute("BEGIN TRANSACTION")
+
+            member = conn.execute(
+                """
+                SELECT role
+                FROM workspace_memberships
+                WHERE workspace_id = ?
+                  AND user_id = ?
+                  AND is_active = TRUE
+                """,
+                [workspace_id, user_id],
+            ).fetchone()
+
+            if member is None:
+                raise ValueError("Active workspace membership not found.")
+
+            if member[0] == "OWNER":
+                owner_count = conn.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM workspace_memberships
+                    WHERE workspace_id = ?
+                      AND role = 'OWNER'
+                      AND is_active = TRUE
+                    """,
+                    [workspace_id],
+                ).fetchone()[0]
+
+                if owner_count <= 1:
+                    raise ValueError(
+                        "The last workspace owner cannot be deactivated."
+                    )
+
+            conn.execute(
+                """
+                UPDATE workspace_memberships
+                SET is_active = FALSE,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE workspace_id = ?
+                  AND user_id = ?
+                """,
+                [workspace_id, user_id],
+            )
+
+            self._bump_permissions_version(conn, user_id)
+            conn.execute("COMMIT")
+
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+        finally:
+            conn.close()
+
+    def list_user_workspaces(
+        self,
+        user_id: str,
+    ) -> list[dict[str, Any]]:
+        conn = self._get_connection()
+
+        try:
+            rows = conn.execute(
+                """
+                SELECT
+                    w.workspace_id,
+                    w.name,
+                    w.slug,
+                    m.role,
+                    m.created_at AS membership_created_at
+                FROM workspace_memberships AS m
+                INNER JOIN workspaces AS w
+                    ON w.workspace_id = m.workspace_id
+                WHERE m.user_id = ?
+                  AND m.is_active = TRUE
+                  AND w.is_active = TRUE
+                ORDER BY w.name
+                """,
+                [user_id],
+            ).fetchall()
+
+            columns = [item[0] for item in conn.description]
+
+            return [
+                dict(zip(columns, row, strict=True))
+                for row in rows
+            ]
+
+        finally:
+            conn.close()
+
+==========================================================================================
+FILE: C:\Users\HP\Documents\Codex\ACCES_ALGERIA\src\services\orchestration.py
+==========================================================================================
+from __future__ import annotations
+
+from src.lpsme.dossier import LPSMEDossierBuilder
+from src.lpsme.graph import LocalPartnerGraphEngine
+from src.lpsme.models import OrganizationRecord
+from src.lpsme.network import LPSMENetworkIntelligence
+from src.lpsme.regulatory import RegulatoryEligibilityEngine
+from src.lpsme.scoring import LPSMEIndependentScorer
+from src.lpsme.verification import EvidenceVerificationGate
+
+
+class IntelligenceOrchestrator:
+    """Orchestrate LPSME engines with mandatory evidence verification."""
+
+    def __init__(self) -> None:
+        self.scorer = LPSMEIndependentScorer()
+        self.regulatory_engine = RegulatoryEligibilityEngine()
+        self.verification_gate = EvidenceVerificationGate()
+        self.graph_engine = LocalPartnerGraphEngine()
+        self.dossier_builder = LPSMEDossierBuilder()
+
+    def process_partner_dossier(
+        self,
+        org: OrganizationRecord,
+        sector: str,
+        strategic_fit: float,
+        operational_cap: float,
+        regulatory_score: float,
+        required_nae: list[str] | None = None,
+    ):
+        verification = self.verification_gate.evaluate_organization(org)
+
+        verified_org = OrganizationRecord.model_validate(
+            {
+                **org.model_dump(),
+                "verification_status": verification.approved_status,
+            }
+        )
+
+        reg_assessment = self.regulatory_engine.evaluate_partner(
+            verified_org,
+            sector,
+            required_nae,
+        )
+
+        scorecard = self.scorer.compute_score(
+            verified_org,
+            strategic_fit,
+            operational_cap,
+            regulatory_score,
+        )
+
+        net_intel = LPSMENetworkIntelligence(self.graph_engine)
+        metrics = net_intel.analyze_entity(verified_org.org_id)
+
+        return self.dossier_builder.build_dossier(
+            verified_org,
+            scorecard,
+            reg_assessment,
+            metrics,
+        )
+
+==========================================================================================
+FILE: C:\Users\HP\Documents\Codex\ACCES_ALGERIA\tests\conftest.py
+==========================================================================================
+"""Shared pytest fixtures that keep ordinary unit tests offline."""
+
+from __future__ import annotations
+
+import socket
+
+import pytest
+
+
+class LiveNetworkBlocked(RuntimeError):
+    """Raised when an unmarked test tries to open a TCP connection."""
+
+def _guard_tcp(self: socket.socket, address: object) -> None:
+    if self.family in (socket.AF_INET, socket.AF_INET6):
+        host = address[0] if isinstance(address, tuple) else None
+        if host not in ("127.0.0.1", "::1", "localhost", "::"):
+            raise LiveNetworkBlocked(f"Live network access is blocked in unit tests: {address!r}")
+    _REAL_CONNECT(self, address)
+
+def _guard_tcp_ex(self: socket.socket, address: object) -> int:
+    if self.family in (socket.AF_INET, socket.AF_INET6):
+        host = address[0] if isinstance(address, tuple) else None
+        if host not in ("127.0.0.1", "::1", "localhost", "::"):
+            raise LiveNetworkBlocked(f"Live network access is blocked in unit tests: {address!r}")
+    return _REAL_CONNECT_EX(self, address)
+
+_REAL_CONNECT = socket.socket.connect
+_REAL_CONNECT_EX = socket.socket.connect_ex
+
+@pytest.fixture(autouse=True)
+def block_live_network(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Block TCP for ordinary tests; a ``live`` mark explicitly opts out."""
+    if request.node.get_closest_marker("live"):
+        return
+    monkeypatch.setattr(socket.socket, "connect", _guard_tcp)
+    monkeypatch.setattr(socket.socket, "connect_ex", _guard_tcp_ex)
+
+@pytest.fixture(autouse=True)
+def no_real_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep a developer's real Comtrade key out of each test."""
+    monkeypatch.delenv("COMTRADE_API_KEY", raising=False)
+
+==========================================================================================
+FILE: C:\Users\HP\Documents\Codex\ACCES_ALGERIA\tests\test_api\test_jwt_auth.py
+==========================================================================================
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+
+import jwt
+import pytest
+from argon2 import PasswordHasher
+from fastapi.testclient import TestClient
+
+from src.api.app import app
+from src.api.core.config import settings
+from src.persistence.auth_store import AuthStore
+from src.security.jwt import SessionAuthService, TokenService
+
+client = TestClient(app)
+
+
+@pytest.fixture
+def auth_store(tmp_path):
+    db_file = tmp_path / "jwt_corrective_test.duckdb"
+    return AuthStore(db_path=str(db_file))
+
+
+def test_token_issuance_and_verification(auth_store):
+    user = auth_store.create_user(
+        "token_test@example.com",
+        "SecurePass123!",
+    )
+
+    expires_at = (
+        datetime.now(UTC) + timedelta(minutes=15)
+    ).isoformat()
+
+    sid = auth_store.create_session(user["user_id"], expires_at)
+
+    token, exp = TokenService.create_access_token(
+        user["user_id"],
+        sid,
+        1,
+    )
+
+    assert isinstance(token, str)
+    assert exp > 0
+
+    payload = TokenService.verify_and_decode_token(token)
+
+    assert payload["sub"] == user["user_id"]
+    assert payload["sid"] == sid
+    assert payload["ver"] == 1
+    assert payload["iss"] == settings.jwt_issuer
+    assert payload["aud"] == settings.jwt_audience
+
+
+def test_token_verification_strict_failure_cases(auth_store):
+    user = auth_store.create_user(
+        "strict_test@example.com",
+        "SecurePass123!",
+    )
+
+    expires_at = (
+        datetime.now(UTC) + timedelta(minutes=15)
+    ).isoformat()
+
+    sid = auth_store.create_session(user["user_id"], expires_at)
+
+    token, _ = TokenService.create_access_token(
+        user["user_id"],
+        sid,
+        1,
+    )
+
+    secret = settings.jwt_secret_key.get_secret_value()
+
+    # 1. Wrong audience
+    wrong_aud_payload = jwt.decode(
+        token,
+        options={"verify_signature": False},
+    )
+    wrong_aud_payload["aud"] = "wrong-audience"
+
+    wrong_aud_token = jwt.encode(
+        wrong_aud_payload,
+        secret,
+        algorithm="HS256",
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="Token validation failed",
+    ):
+        TokenService.verify_and_decode_token(wrong_aud_token)
+
+    # 2. Invalid algorithm
+    payload_clean = jwt.decode(
+        token,
+        options={"verify_signature": False},
+    )
+
+    alt_alg_token = jwt.encode(
+        payload_clean,
+        "x" * 48,
+        algorithm="HS384",
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="Token validation failed",
+    ):
+        TokenService.verify_and_decode_token(alt_alg_token)
+
+    # 3. Missing required claim
+    missing_claim_payload = jwt.decode(
+        token,
+        options={"verify_signature": False},
+    )
+
+    del missing_claim_payload["sid"]
+
+    missing_claim_token = jwt.encode(
+        missing_claim_payload,
+        secret,
+        algorithm="HS256",
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="Token validation failed",
+    ):
+        TokenService.verify_and_decode_token(missing_claim_token)
+
+    # 4. Boolean permissions version
+    bool_ver_payload = jwt.decode(
+        token,
+        options={"verify_signature": False},
+    )
+
+    bool_ver_payload["ver"] = True
+
+    bool_ver_token = jwt.encode(
+        bool_ver_payload,
+        secret,
+        algorithm="HS256",
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="Invalid or missing 'ver' claim",
+    ):
+        TokenService.verify_and_decode_token(bool_ver_token)
+
+    # 5. Negative permissions version
+    neg_ver_payload = jwt.decode(
+        token,
+        options={"verify_signature": False},
+    )
+
+    neg_ver_payload["ver"] = -1
+
+    neg_ver_token = jwt.encode(
+        neg_ver_payload,
+        secret,
+        algorithm="HS256",
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="Invalid or missing 'ver' claim",
+    ):
+        TokenService.verify_and_decode_token(neg_ver_token)
+
+    # 6. Future-issued token
+    future_iat_payload = jwt.decode(
+        token,
+        options={"verify_signature": False},
+    )
+
+    future_iat_payload["iat"] = (
+        int(datetime.now(UTC).timestamp()) + 300
+    )
+
+    future_iat_token = jwt.encode(
+        future_iat_payload,
+        secret,
+        algorithm="HS256",
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="Token issued in the future",
+    ):
+        TokenService.verify_and_decode_token(future_iat_token)
+
+    # 7. Malformed token
+    with pytest.raises(
+        ValueError,
+        match="Token validation failed",
+    ):
+        TokenService.verify_and_decode_token(
+            "not.a.valid.jwt.string"
+        )
+
+
+def test_session_validation_edge_cases(auth_store):
+    user = auth_store.create_user(
+        "session_edge@example.com",
+        "SecurePass123!",
+    )
+
+    expires_at = (
+        datetime.now(UTC) + timedelta(minutes=15)
+    ).isoformat()
+
+    sid = auth_store.create_session(user["user_id"], expires_at)
+
+    token, _ = TokenService.create_access_token(
+        user["user_id"],
+        sid,
+        1,
+    )
+
+    auth_service = SessionAuthService(auth_store=auth_store)
+
+    # 1. Inactive user
+    conn = auth_store._get_connection()
+
+    try:
+        conn.execute(
+            "UPDATE users SET is_active = FALSE WHERE user_id = ?",
+            [user["user_id"]],
+        )
+    finally:
+        conn.close()
+
+    with pytest.raises(
+        ValueError,
+        match="User account is inactive",
+    ):
+        auth_service.authenticate_request(token)
+
+    # Reactivate user
+    conn = auth_store._get_connection()
+
+    try:
+        conn.execute(
+            "UPDATE users SET is_active = TRUE WHERE user_id = ?",
+            [user["user_id"]],
+        )
+    finally:
+        conn.close()
+
+    # 2. Missing user
+    conn = auth_store._get_connection()
+
+    try:
+        conn.execute(
+            "DELETE FROM users WHERE user_id = ?",
+            [user["user_id"]],
+        )
+    finally:
+        conn.close()
+
+    with pytest.raises(
+        ValueError,
+        match="User account is inactive or does not exist",
+    ):
+        auth_service.authenticate_request(token)
+
+
+def test_api_integration_and_isolation(monkeypatch, tmp_path):
+    db_file = tmp_path / "isolated_api.duckdb"
+    store = AuthStore(db_path=str(db_file))
+
+    store.create_user(
+        "isolated@example.com",
+        "SecretPass123!",
+    )
+
+    monkeypatch.setattr(
+        "src.api.routers.auth.AuthStore",
+        lambda db_path=None: store,
+    )
+
+    monkeypatch.setattr(
+        "src.security.jwt.AuthStore",
+        lambda db_path=None: store,
+    )
+
+    # 1. Successful login
+    response = client.post(
+        "/api/v1/auth/login",
+        json={
+            "email": "isolated@example.com",
+            "password": "SecretPass123!",
+        },
+    )
+
+    assert response.status_code == 200
+
+    data = response.json()
+    assert "access_token" in data
+
+    token = data["access_token"]
+
+    # 2. Invalid credentials
+    fail_resp = client.post(
+        "/api/v1/auth/login",
+        json={
+            "email": "isolated@example.com",
+            "password": "WrongPassword",
+        },
+    )
+
+    assert fail_resp.status_code == 401
+    assert fail_resp.json()["detail"] == "Invalid email or password."
+
+    # 3. Successful /me
+    me_resp = client.get(
+        "/api/v1/auth/me",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert me_resp.status_code == 200
+    assert me_resp.json()["email"] == "isolated@example.com"
+
+    # 4. Successful logout
+    logout_resp = client.post(
+        "/api/v1/auth/logout",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert logout_resp.status_code == 200
+
+    # 5. Rejected token after logout
+    after_logout = client.get(
+        "/api/v1/auth/me",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert after_logout.status_code == 401
+    assert (
+        after_logout.json()["detail"]
+        == "Could not validate credentials."
+    )
+
+
+def test_password_hash_is_upgraded_after_successful_verification(
+    auth_store,
+):
+    email = "rehash_test@example.com"
+    password = "SecurePass123!"
+
+    user = auth_store.create_user(email, password)
+
+    old_hasher = PasswordHasher(
+        time_cost=1,
+        memory_cost=8192,
+        parallelism=1,
+    )
+
+    old_hash = old_hasher.hash(password)
+
+    conn = auth_store._get_connection()
+
+    try:
+        conn.execute(
+            """
+            UPDATE users
+            SET password_hash = ?
+            WHERE user_id = ?
+            """,
+            [old_hash, user["user_id"]],
+        )
+    finally:
+        conn.close()
+
+    assert auth_store._password_hasher.check_needs_rehash(old_hash)
+
+    assert auth_store.verify_user_password(email, password) is True
+
+    conn = auth_store._get_connection()
+
+    try:
+        updated_hash = conn.execute(
+            """
+            SELECT password_hash
+            FROM users
+            WHERE user_id = ?
+            """,
+            [user["user_id"]],
+        ).fetchone()[0]
+    finally:
+        conn.close()
+
+    assert updated_hash != old_hash
+
+    assert not auth_store._password_hasher.check_needs_rehash(
+        updated_hash
+    )
+
+    assert auth_store.verify_user_password(email, password) is True
+
+
+def test_nonexistent_user_uses_dummy_password_verification(
+    auth_store,
+    monkeypatch,
+):
+    original_dummy_verify = auth_store._verify_dummy_password
+    verification_calls = []
+
+    def tracked_dummy_verify(password):
+        verification_calls.append(password)
+        original_dummy_verify(password)
+
+    monkeypatch.setattr(
+        auth_store,
+        "_verify_dummy_password",
+        tracked_dummy_verify,
+    )
+
+    result = auth_store.verify_user_password(
+        "missing@example.com",
+        "SomePassword123!",
+    )
+
+    assert result is False
+    assert verification_calls == ["SomePassword123!"]
+
+
+def test_wrong_password_does_not_upgrade_password_hash(auth_store):
+    email = "wrong_password_rehash@example.com"
+    password = "SecurePass123!"
+
+    user = auth_store.create_user(email, password)
+
+    conn = auth_store._get_connection()
+
+    try:
+        original_hash = conn.execute(
+            """
+            SELECT password_hash
+            FROM users
+            WHERE user_id = ?
+            """,
+            [user["user_id"]],
+        ).fetchone()[0]
+    finally:
+        conn.close()
+
+    assert (
+        auth_store.verify_user_password(
+            email,
+            "WrongPassword123!",
+        )
+        is False
+    )
+
+    conn = auth_store._get_connection()
+
+    try:
+        current_hash = conn.execute(
+            """
+            SELECT password_hash
+            FROM users
+            WHERE user_id = ?
+            """,
+            [user["user_id"]],
+        ).fetchone()[0]
+    finally:
+        conn.close()
+
+    assert current_hash == original_hash
+
+
+def test_api_nonexistent_user_triggers_dummy_password_verification(
+    monkeypatch,
+    tmp_path,
+):
+    store = AuthStore(
+        db_path=str(tmp_path / "dummy_api_test.duckdb")
+    )
+
+    verification_calls = []
+    original_verify = store._verify_dummy_password
+
+    def tracked_verify(password):
+        verification_calls.append(password)
+        original_verify(password)
+
+    monkeypatch.setattr(
+        store,
+        "_verify_dummy_password",
+        tracked_verify,
+    )
+
+    monkeypatch.setattr(
+        "src.api.routers.auth.AuthStore",
+        lambda db_path=None: store,
+    )
+
+    submitted_password = "SomePassword123!"
+
+    response = client.post(
+        "/api/v1/auth/login",
+        json={
+            "email": "missing_api@example.com",
+            "password": submitted_password,
+        },
+    )
+
+    assert response.status_code == 401
+
+    assert response.json()["detail"] == "Invalid email or password."
+
+    assert verification_calls == [submitted_password]
+
+
+# A5 — Additional JWT and session security tests
+
+
+def test_expired_jwt_is_rejected():
+    now = datetime.now(UTC)
+
+    expired_payload = {
+        "sub": "test-user",
+        "sid": "test-session",
+        "ver": 1,
+        "iat": now - timedelta(minutes=10),
+        "exp": now - timedelta(minutes=5),
+        "iss": settings.jwt_issuer,
+        "aud": settings.jwt_audience,
+    }
+
+    token = jwt.encode(
+        expired_payload,
+        settings.jwt_secret_key.get_secret_value(),
+        algorithm="HS256",
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="Token validation failed",
+    ):
+        TokenService.verify_and_decode_token(token)
+
+
+def test_expired_session_is_rejected(auth_store):
+    user = auth_store.create_user(
+        "expired_session@example.com",
+        "SecurePass123!",
+    )
+
+    expires_at = (
+        datetime.now(UTC) - timedelta(minutes=5)
+    ).isoformat()
+
+    session_id = auth_store.create_session(
+        user["user_id"],
+        expires_at,
+    )
+
+    token, _ = TokenService.create_access_token(
+        user["user_id"],
+        session_id,
+        1,
+    )
+
+    auth_service = SessionAuthService(auth_store=auth_store)
+
+    with pytest.raises(
+        ValueError,
+        match="Session has expired",
+    ):
+        auth_service.authenticate_request(token)
+
+
+def test_permissions_version_mismatch_is_rejected(auth_store):
+    user = auth_store.create_user(
+        "permissions_version@example.com",
+        "SecurePass123!",
+    )
+
+    expires_at = (
+        datetime.now(UTC) + timedelta(minutes=15)
+    ).isoformat()
+
+    session_id = auth_store.create_session(
+        user["user_id"],
+        expires_at,
+    )
+
+    token, _ = TokenService.create_access_token(
+        user["user_id"],
+        session_id,
+        1,
+    )
+
+    auth_store.update_permissions_version(
+        user["user_id"],
+        2,
+    )
+
+    auth_service = SessionAuthService(auth_store=auth_store)
+
+    with pytest.raises(
+        ValueError,
+        match="User permissions have changed",
+    ):
+        auth_service.authenticate_request(token)
+
+
+def test_session_user_mismatch_is_rejected(auth_store):
+    user_one = auth_store.create_user(
+        "session_owner@example.com",
+        "SecurePass123!",
+    )
+
+    user_two = auth_store.create_user(
+        "different_user@example.com",
+        "SecurePass123!",
+    )
+
+    expires_at = (
+        datetime.now(UTC) + timedelta(minutes=15)
+    ).isoformat()
+
+    session_id = auth_store.create_session(
+        user_one["user_id"],
+        expires_at,
+    )
+
+    token, _ = TokenService.create_access_token(
+        user_two["user_id"],
+        session_id,
+        1,
+    )
+
+    auth_service = SessionAuthService(auth_store=auth_store)
+
+    with pytest.raises(
+        ValueError,
+        match="Session does not belong to this user",
+    ):
+        auth_service.authenticate_request(token)
+
+==========================================================================================
+FILE: C:\Users\HP\Documents\Codex\ACCES_ALGERIA\tests\test_api\test_lpsme_router.py
+==========================================================================================
+
+from __future__ import annotations
+
+import pytest
+from fastapi.testclient import TestClient
+
+from src.api.app import app
+from src.persistence.auth_store import AuthStore
+
+client = TestClient(app)
+
+
+@pytest.fixture
+def authenticated_headers(monkeypatch, tmp_path):
+    db_file = tmp_path / "lpsme_auth_test.duckdb"
+    store = AuthStore(db_path=str(db_file))
+
+    store.create_user(
+        "lpsme_test@example.com",
+        "SecurePass123!",
+    )
+
+    monkeypatch.setattr(
+        "src.api.routers.auth.AuthStore",
+        lambda db_path=None: store,
+    )
+
+    monkeypatch.setattr(
+        "src.security.jwt.AuthStore",
+        lambda db_path=None: store,
+    )
+
+    login_response = client.post(
+        "/api/v1/auth/login",
+        json={
+            "email": "lpsme_test@example.com",
+            "password": "SecurePass123!",
+        },
+    )
+
+    assert login_response.status_code == 200
+
+    token = login_response.json()["access_token"]
+
+    return {"Authorization": f"Bearer {token}"}
+
+
+def test_health_endpoint():
+    response = client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "healthy"
+
+
+def test_lpsme_dossier_requires_authentication():
+    payload = {
+        "org_id": "ORG-API-1",
+        "legal_name": "SARL API Motors",
+        "sector": "Luxury Automotive",
+        "strategic_fit": 88.0,
+        "operational_cap": 90.0,
+        "regulatory_score": 100.0,
+        "rc_number": "16/00-999999",
+    }
+
+    response = client.post(
+        "/api/v1/lpsme/dossier",
+        json=payload,
+    )
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Could not validate credentials."
+
+
+def test_lpsme_dossier_endpoint(authenticated_headers):
+    payload = {
+        "org_id": "ORG-API-1",
+        "legal_name": "SARL API Motors",
+        "sector": "Luxury Automotive",
+        "strategic_fit": 88.0,
+        "operational_cap": 90.0,
+        "regulatory_score": 100.0,
+        "rc_number": "16/00-999999",
+    }
+
+    response = client.post(
+        "/api/v1/lpsme/dossier",
+        json=payload,
+        headers=authenticated_headers,
+    )
+
+    assert response.status_code == 200
+
+    data = response.json()
+
+    assert data["scorecard"]["composite_score"] > 80.0
+    assert data["regulatory_assessment"]["decision"] in (
+        "ELIGIBLE",
+        "CONDITIONAL",
+    )
+
+
+def test_lpsme_graph_export_requires_authentication():
+    response = client.get("/api/v1/lpsme/graph/export")
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Could not validate credentials."
+
+
+def test_lpsme_graph_export_authenticated(authenticated_headers):
+    response = client.get(
+        "/api/v1/lpsme/graph/export",
+        headers=authenticated_headers,
+    )
+
+    assert response.status_code == 200
+
+==========================================================================================
+FILE: C:\Users\HP\Documents\Codex\ACCES_ALGERIA\tests\test_workspace_authorization.py
+==========================================================================================
+
+from __future__ import annotations
+
+import pytest
+from fastapi import HTTPException
+
+from src.api.dependencies import auth as auth_dependencies
+
+
+class FakeWorkspaceStore:
+    def __init__(
+        self,
+        workspace: dict | None,
+        membership: dict | None,
+    ) -> None:
+        self.workspace = workspace
+        self.membership = membership
+
+    def get_workspace(self, workspace_id: str):
+        return self.workspace
+
+    def get_membership(self, workspace_id: str, user_id: str):
+        return self.membership
+
+
+@pytest.fixture
+def active_membership():
+    return {
+        "workspace_id": "workspace-1",
+        "user_id": "user-1",
+        "role": "ANALYST",
+        "is_active": True,
+    }
+
+
+def configure_store(
+    monkeypatch,
+    workspace,
+    membership,
+):
+    fake_store = FakeWorkspaceStore(workspace, membership)
+
+    monkeypatch.setattr(
+        auth_dependencies,
+        "WorkspaceStore",
+        lambda: fake_store,
+    )
+
+
+def test_active_workspace_member_is_authorized(
+    monkeypatch,
+    active_membership,
+):
+    configure_store(
+        monkeypatch,
+        {"workspace_id": "workspace-1", "is_active": True},
+        active_membership,
+    )
+
+    result = auth_dependencies.get_current_workspace_membership(
+        "workspace-1",
+        {"user_id": "user-1"},
+    )
+
+    assert result == active_membership
+
+
+@pytest.mark.parametrize(
+    "workspace",
+    [
+        None,
+        {"workspace_id": "workspace-1", "is_active": False},
+    ],
+)
+def test_missing_or_inactive_workspace_is_rejected(
+    monkeypatch,
+    workspace,
+):
+    configure_store(monkeypatch, workspace, None)
+
+    with pytest.raises(HTTPException) as exc_info:
+        auth_dependencies.get_current_workspace_membership(
+            "workspace-1",
+            {"user_id": "user-1"},
+        )
+
+    assert exc_info.value.status_code == 403
+
+
+def test_non_member_is_rejected(
+    monkeypatch,
+):
+    configure_store(
+        monkeypatch,
+        {"workspace_id": "workspace-1", "is_active": True},
+        None,
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        auth_dependencies.get_current_workspace_membership(
+            "workspace-1",
+            {"user_id": "user-1"},
+        )
+
+    assert exc_info.value.status_code == 403
+
+
+def test_allowed_workspace_role_is_authorized(
+    active_membership,
+):
+    dependency = auth_dependencies.require_workspace_roles(
+        "OWNER",
+        "ADMIN",
+        "ANALYST",
+    )
+
+    result = dependency(active_membership)
+
+    assert result == active_membership
+
+
+def test_disallowed_workspace_role_is_rejected(
+    active_membership,
+):
+    dependency = auth_dependencies.require_workspace_roles(
+        "OWNER",
+        "ADMIN",
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        dependency(active_membership)
+
+    assert exc_info.value.status_code == 403
+
+
+@pytest.mark.parametrize(
+    "roles",
+    [
+        (),
+        ("SUPERUSER",),
+    ],
+)
+def test_invalid_role_configuration_is_rejected(roles):
+    with pytest.raises(ValueError, match="Invalid or missing"):
+        auth_dependencies.require_workspace_roles(*roles)
+
+==========================================================================================
+FILE: C:\Users\HP\Documents\Codex\ACCES_ALGERIA\tests\test_workspace_store.py
+==========================================================================================
+
+from __future__ import annotations
+
+import pytest
+
+from src.persistence.auth_store import AuthStore
+from src.persistence.workspace_store import WorkspaceStore
+
+
+@pytest.fixture
+def stores(tmp_path):
+    db_path = str(tmp_path / "workspace_test.duckdb")
+
+    auth_store = AuthStore(db_path=db_path)
+    workspace_store = WorkspaceStore(db_path=db_path)
+
+    owner = auth_store.create_user(
+        email="owner@example.com",
+        password="Strong-Test-Password-123!",
+    )
+
+    yield auth_store, workspace_store, owner["user_id"]
+
+
+def test_create_workspace_creates_owner_membership(stores):
+    _auth, workspaces, owner_id = stores
+
+    workspace = workspaces.create_workspace(
+        name="Access Algeria Internal",
+        slug="access-algeria-internal",
+        owner_user_id=owner_id,
+    )
+
+    membership = workspaces.get_membership(
+        workspace["workspace_id"],
+        owner_id,
+    )
+
+    assert workspace["name"] == "Access Algeria Internal"
+    assert membership is not None
+    assert membership["role"] == "OWNER"
+
+
+def test_add_member_and_list_workspaces(stores):
+    auth, workspaces, owner_id = stores
+
+    member = auth.create_user(
+        email="analyst@example.com",
+        password="Strong-Test-Password-456!",
+    )
+    member_id = member["user_id"]
+
+    workspace = workspaces.create_workspace(
+        "Access Algeria",
+        "access-algeria",
+        owner_id,
+    )
+
+    membership = workspaces.add_member(
+        workspace["workspace_id"],
+        member_id,
+        "ANALYST",
+    )
+
+    assert membership["role"] == "ANALYST"
+
+    user_workspaces = workspaces.list_user_workspaces(member_id)
+
+    assert len(user_workspaces) == 1
+    assert user_workspaces[0]["workspace_id"] == workspace["workspace_id"]
+
+
+def test_user_cannot_be_added_twice(stores):
+    auth, workspaces, owner_id = stores
+
+    member = auth.create_user(
+        email="duplicate@example.com",
+        password="Strong-Test-Password-789!",
+    )
+    member_id = member["user_id"]
+
+    workspace = workspaces.create_workspace(
+        "Access Algeria",
+        "access-algeria",
+        owner_id,
+    )
+
+    workspaces.add_member(
+        workspace["workspace_id"],
+        member_id,
+        "VIEWER",
+    )
+
+    with pytest.raises(ValueError, match="already an active"):
+        workspaces.add_member(
+            workspace["workspace_id"],
+            member_id,
+            "ANALYST",
+        )
+
+
+def test_owner_cannot_be_assigned_through_role_update(stores):
+    auth, workspaces, owner_id = stores
+
+    member = auth.create_user(
+        email="member@example.com",
+        password="Strong-Test-Password-000!",
+    )
+    member_id = member["user_id"]
+
+    workspace = workspaces.create_workspace(
+        "Access Algeria",
+        "access-algeria",
+        owner_id,
+    )
+
+    workspaces.add_member(
+        workspace["workspace_id"],
+        member_id,
+        "ANALYST",
+    )
+
+    with pytest.raises(ValueError, match="OWNER role cannot"):
+        workspaces.update_member_role(
+            workspace["workspace_id"],
+            member_id,
+            "OWNER",
+        )
+
+
+def test_last_owner_cannot_be_deactivated(stores):
+    _auth, workspaces, owner_id = stores
+
+    workspace = workspaces.create_workspace(
+        "Access Algeria",
+        "access-algeria",
+        owner_id,
+    )
+
+    with pytest.raises(ValueError, match="last workspace owner"):
+        workspaces.deactivate_member(
+            workspace["workspace_id"],
+            owner_id,
+        )
+
+
+def test_membership_changes_increment_permissions_version(stores):
+    auth, workspaces, owner_id = stores
+
+    member = auth.create_user(
+        email="version@example.com",
+        password="Strong-Test-Password-999!",
+    )
+    member_id = member["user_id"]
+
+    before = auth.get_user_by_id(member_id)["permissions_version"]
+
+    workspace = workspaces.create_workspace(
+        "Access Algeria",
+        "access-algeria",
+        owner_id,
+    )
+
+    workspaces.add_member(
+        workspace["workspace_id"],
+        member_id,
+        "ANALYST",
+    )
+
+    after = auth.get_user_by_id(member_id)["permissions_version"]
+
+    assert after == before + 1

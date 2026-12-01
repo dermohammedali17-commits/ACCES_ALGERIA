@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import pytest
 from pydantic import SecretStr, ValidationError
@@ -119,3 +119,15 @@ def test_duplicate_trusted_proxy_ips_normalized():
     )
 
     assert settings.trusted_proxy_ips == ["127.0.0.1", "::1"]
+
+
+def test_debug_mode_rejected_in_production():
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(
+            environment="production",
+            jwt_secret_key=SecretStr("secure-production-secret-key-2026-xyz"),
+            debug_mode=True,
+            deployment_workers=1,
+        )
+
+    assert "DEBUG_MODE must be disabled in production" in str(exc_info.value)

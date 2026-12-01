@@ -1,0 +1,1434 @@
+ACCESS ALGERIA - A64 PHASE 1 SOURCE REVIEW
+
+==========================================================================================
+FILE: src\api\app.py
+==========================================================================================
+from __future__ import annotations
+
+from fastapi import FastAPI
+
+from src.api.core.config import settings
+from src.api.middleware.rate_limiter import LoginRateLimitMiddleware
+from src.api.middleware.security_headers import SecurityHeadersMiddleware
+from src.api.routers.auth import router as auth_router
+from src.api.routers.lpsme import router as lpsme_router
+
+app = FastAPI(
+    title=settings.app_name,
+    version="1.0.0",
+    docs_url="/docs",
+    redoc_url="/redoc",
+)
+# Security Middleware
+app.add_middleware(
+    LoginRateLimitMiddleware,
+    settings=settings,
+)
+app.add_middleware(
+    SecurityHeadersMiddleware,
+    settings=settings,
+)
+# API Routers
+app.include_router(
+    lpsme_router,
+    prefix=settings.api_v1_prefix,
+)
+
+app.include_router(
+    auth_router,
+    prefix=settings.api_v1_prefix,
+)
+
+
+@app.get("/health", tags=["Health"])
+def health_check() -> dict[str, str]:
+    return {
+        "status": "healthy",
+        "environment": settings.environment,
+    }
+
+==========================================================================================
+FILE: src\api\routers\lpsme.py
+==========================================================================================
+from __future__ import annotations
+
+from typing import Any
+from uuid import uuid4
+
+from fastapi import APIRouter, Depends
+from pydantic import BaseModel, Field
+
+from src.api.dependencies.auth import get_current_user
+from src.lpsme.exporter import LPSMEGraphExporter
+from src.lpsme.models import (
+    EvidenceCitation,
+    OrganizationRecord,
+    StakeholderCategory,
+    VerificationStatus,
+)
+from src.services.orchestration import IntelligenceOrchestrator
+
+router = APIRouter(prefix="/lpsme", tags=["LPSME Intelligence"])
+
+orchestrator = IntelligenceOrchestrator()
+
+
+class DossierRequest(BaseModel):
+    org_id: str = Field(min_length=1)
+    legal_name: str = Field(min_length=1)
+    sector: str = Field(min_length=1)
+    strategic_fit: float = Field(ge=0.0, le=100.0)
+    operational_cap: float = Field(ge=0.0, le=100.0)
+    regulatory_score: float = Field(ge=0.0, le=100.0)
+    rc_number: str | None = None
+
+
+@router.post("/dossier")
+def generate_partner_dossier(
+    req: DossierRequest,
+    current_user: dict[str, Any] = Depends(get_current_user),
+):
+    submission_id = uuid4().hex
+
+    citation = EvidenceCitation(
+        citation_id=f"C-USER-{submission_id}",
+        source_code="USER_SUBMISSION",
+        source_reference=f"API-SUBMISSION:{submission_id}",
+        extraction_method="USER_SUBMISSION",
+        extracted_excerpt=(
+            "Organization information submitted through the authenticated "
+            "LPSME API. No independent official registry verification "
+            "has been performed."
+        ),
+        confidence=0.0,
+    )
+
+    org = OrganizationRecord(
+        org_id=req.org_id,
+        legal_name=req.legal_name,
+        rc_number=req.rc_number,
+        stakeholder_category=StakeholderCategory.COMMERCIAL_STAKEHOLDER,
+        verification_status=VerificationStatus.DISCOVERED,
+        citations=[citation],
+    )
+
+    dossier = orchestrator.process_partner_dossier(
+        org,
+        req.sector,
+        req.strategic_fit,
+        req.operational_cap,
+        req.regulatory_score,
+    )
+
+    return dossier.model_dump()
+
+
+@router.get("/graph/export")
+def export_graph(
+    current_user: dict[str, Any] = Depends(get_current_user),
+):
+    exporter = LPSMEGraphExporter(orchestrator.graph_engine)
+    return exporter.export_cytoscape_json()
+
+==========================================================================================
+FILE: src\api\dependencies\auth.py
+==========================================================================================
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+from fastapi import Depends, Header, HTTPException, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+
+from src.persistence.workspace_store import WorkspaceStore
+from src.security.jwt import SessionAuthService
+
+bearer_scheme = HTTPBearer(auto_error=False)
+
+
+def get_current_user(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+) -> dict[str, Any]:
+    """Authenticate the current user using a Bearer access token."""
+
+    if credentials is None or credentials.scheme.lower() != "bearer":
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Could not validate credentials.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    try:
+        return SessionAuthService().authenticate_request(
+            credentials.credentials
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Could not validate credentials.",
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
+
+
+def get_current_workspace_membership(
+    workspace_id: str = Header(..., alias="X-Workspace-ID"),
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Require active membership in the requested workspace."""
+
+    workspace_store = WorkspaceStore()
+
+    workspace = workspace_store.get_workspace(workspace_id)
+
+    if workspace is None or not workspace["is_active"]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access to this workspace is not permitted.",
+        )
+
+    membership = workspace_store.get_membership(
+        workspace_id,
+        current_user["user_id"],
+    )
+
+    if membership is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access to this workspace is not permitted.",
+        )
+
+    return membership
+
+
+def require_workspace_roles(
+    *allowed_roles: str,
+) -> Callable[..., dict[str, Any]]:
+    """Create a dependency that restricts access to specified roles."""
+
+    normalized_roles = {
+        role.strip().upper()
+        for role in allowed_roles
+        if isinstance(role, str) and role.strip()
+    }
+
+    valid_roles = WorkspaceStore.ROLES
+
+    if not normalized_roles or not normalized_roles.issubset(valid_roles):
+        raise ValueError("Invalid or missing workspace roles.")
+
+    def role_dependency(
+        membership: dict[str, Any] = Depends(
+            get_current_workspace_membership
+        ),
+    ) -> dict[str, Any]:
+        if membership["role"] not in normalized_roles:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Insufficient workspace permissions.",
+            )
+
+        return membership
+
+    return role_dependency
+
+==========================================================================================
+FILE: src\persistence\workspace_store.py
+==========================================================================================
+
+from __future__ import annotations
+
+import uuid
+from pathlib import Path
+from typing import Any
+
+import duckdb
+
+from src.api.core.config import settings
+
+
+class WorkspaceStore:
+    """Persistent workspace and membership storage backed by DuckDB."""
+
+    ROLES = frozenset({"OWNER", "ADMIN", "ANALYST", "VIEWER"})
+    ASSIGNABLE_ROLES = frozenset({"ADMIN", "ANALYST", "VIEWER"})
+
+    def __init__(self, db_path: str | None = None) -> None:
+        self.db_path = str(db_path or settings.auth_database_path)
+
+        if self.db_path != ":memory:":
+            Path(self.db_path).parent.mkdir(
+                parents=True,
+                exist_ok=True,
+            )
+
+        self._initialize_schema()
+
+    def _get_connection(self) -> duckdb.DuckDBPyConnection:
+        return duckdb.connect(self.db_path)
+
+    def _initialize_schema(self) -> None:
+        conn = self._get_connection()
+
+        try:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS workspaces (
+                    workspace_id VARCHAR PRIMARY KEY,
+                    name VARCHAR NOT NULL,
+                    slug VARCHAR NOT NULL UNIQUE,
+                    created_by VARCHAR NOT NULL,
+                    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS workspace_memberships (
+                    workspace_id VARCHAR NOT NULL,
+                    user_id VARCHAR NOT NULL,
+                    role VARCHAR NOT NULL
+                        CHECK (role IN ('OWNER', 'ADMIN', 'ANALYST', 'VIEWER')),
+                    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (workspace_id, user_id)
+                )
+            """)
+
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_workspace_members_user
+                ON workspace_memberships(user_id)
+            """)
+
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_workspace_members_workspace
+                ON workspace_memberships(workspace_id)
+            """)
+
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _fetch_dict(
+        conn: duckdb.DuckDBPyConnection,
+        row: tuple[Any, ...] | None,
+    ) -> dict[str, Any] | None:
+        if row is None:
+            return None
+
+        columns = [item[0] for item in conn.description]
+        return dict(zip(columns, row, strict=True))
+
+    @staticmethod
+    def _validate_text(value: str, field: str) -> str:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{field} must be a non-empty string.")
+        return value.strip()
+
+    @classmethod
+    def _validate_role(cls, role: str) -> str:
+        normalized = cls._validate_text(role, "role").upper()
+
+        if normalized not in cls.ROLES:
+            raise ValueError("Unsupported workspace role.")
+
+        return normalized
+
+    @staticmethod
+    def _bump_permissions_version(
+        conn: duckdb.DuckDBPyConnection,
+        user_id: str,
+    ) -> None:
+        conn.execute(
+            """
+            UPDATE users
+            SET permissions_version = permissions_version + 1
+            WHERE user_id = ?
+            """,
+            [user_id],
+        )
+
+    def create_workspace(
+        self,
+        name: str,
+        slug: str,
+        owner_user_id: str,
+    ) -> dict[str, Any]:
+        name = self._validate_text(name, "name")
+        slug = self._validate_text(slug, "slug").casefold()
+        owner_user_id = self._validate_text(
+            owner_user_id,
+            "owner_user_id",
+        )
+
+        if any(char.isspace() for char in slug):
+            raise ValueError("Workspace slug cannot contain whitespace.")
+
+        workspace_id = str(uuid.uuid4())
+        conn = self._get_connection()
+
+        try:
+            conn.execute("BEGIN TRANSACTION")
+
+            user = conn.execute(
+                """
+                SELECT user_id
+                FROM users
+                WHERE user_id = ?
+                  AND is_active = TRUE
+                """,
+                [owner_user_id],
+            ).fetchone()
+
+            if user is None:
+                raise ValueError("Workspace owner is not an active user.")
+
+            conn.execute(
+                """
+                INSERT INTO workspaces (
+                    workspace_id,
+                    name,
+                    slug,
+                    created_by
+                )
+                VALUES (?, ?, ?, ?)
+                """,
+                [workspace_id, name, slug, owner_user_id],
+            )
+
+            conn.execute(
+                """
+                INSERT INTO workspace_memberships (
+                    workspace_id,
+                    user_id,
+                    role,
+                    is_active
+                )
+                VALUES (?, ?, 'OWNER', TRUE)
+                """,
+                [workspace_id, owner_user_id],
+            )
+
+            self._bump_permissions_version(conn, owner_user_id)
+            conn.execute("COMMIT")
+
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+        finally:
+            conn.close()
+
+        workspace = self.get_workspace(workspace_id)
+
+        if workspace is None:
+            raise RuntimeError("Workspace creation could not be verified.")
+
+        return workspace
+
+    def get_workspace(
+        self,
+        workspace_id: str,
+    ) -> dict[str, Any] | None:
+        conn = self._get_connection()
+
+        try:
+            row = conn.execute(
+                """
+                SELECT
+                    workspace_id,
+                    name,
+                    slug,
+                    created_by,
+                    is_active,
+                    created_at
+                FROM workspaces
+                WHERE workspace_id = ?
+                """,
+                [workspace_id],
+            ).fetchone()
+
+            return self._fetch_dict(conn, row)
+
+        finally:
+            conn.close()
+
+    def get_membership(
+        self,
+        workspace_id: str,
+        user_id: str,
+    ) -> dict[str, Any] | None:
+        conn = self._get_connection()
+
+        try:
+            row = conn.execute(
+                """
+                SELECT
+                    workspace_id,
+                    user_id,
+                    role,
+                    is_active,
+                    created_at,
+                    updated_at
+                FROM workspace_memberships
+                WHERE workspace_id = ?
+                  AND user_id = ?
+                  AND is_active = TRUE
+                """,
+                [workspace_id, user_id],
+            ).fetchone()
+
+            return self._fetch_dict(conn, row)
+
+        finally:
+            conn.close()
+
+    def add_member(
+        self,
+        workspace_id: str,
+        user_id: str,
+        role: str,
+    ) -> dict[str, Any]:
+        role = self._validate_role(role)
+
+        if role not in self.ASSIGNABLE_ROLES:
+            raise ValueError(
+                "OWNER role can only be assigned during workspace creation."
+            )
+
+        conn = self._get_connection()
+
+        try:
+            conn.execute("BEGIN TRANSACTION")
+
+            workspace = conn.execute(
+                """
+                SELECT workspace_id
+                FROM workspaces
+                WHERE workspace_id = ?
+                  AND is_active = TRUE
+                """,
+                [workspace_id],
+            ).fetchone()
+
+            if workspace is None:
+                raise ValueError("Workspace does not exist or is inactive.")
+
+            user = conn.execute(
+                """
+                SELECT user_id
+                FROM users
+                WHERE user_id = ?
+                  AND is_active = TRUE
+                """,
+                [user_id],
+            ).fetchone()
+
+            if user is None:
+                raise ValueError("Member is not an active user.")
+
+            existing = conn.execute(
+                """
+                SELECT is_active
+                FROM workspace_memberships
+                WHERE workspace_id = ?
+                  AND user_id = ?
+                """,
+                [workspace_id, user_id],
+            ).fetchone()
+
+            if existing is not None and existing[0]:
+                raise ValueError("User is already an active workspace member.")
+
+            if existing is None:
+                conn.execute(
+                    """
+                    INSERT INTO workspace_memberships (
+                        workspace_id,
+                        user_id,
+                        role
+                    )
+                    VALUES (?, ?, ?)
+                    """,
+                    [workspace_id, user_id, role],
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE workspace_memberships
+                    SET role = ?,
+                        is_active = TRUE,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE workspace_id = ?
+                      AND user_id = ?
+                    """,
+                    [role, workspace_id, user_id],
+                )
+
+            self._bump_permissions_version(conn, user_id)
+            conn.execute("COMMIT")
+
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+        finally:
+            conn.close()
+
+        membership = self.get_membership(workspace_id, user_id)
+
+        if membership is None:
+            raise RuntimeError("Membership creation could not be verified.")
+
+        return membership
+
+    def update_member_role(
+        self,
+        workspace_id: str,
+        user_id: str,
+        new_role: str,
+    ) -> None:
+        new_role = self._validate_role(new_role)
+
+        if new_role == "OWNER":
+            raise ValueError(
+                "OWNER role cannot be assigned through role updates."
+            )
+
+        conn = self._get_connection()
+
+        try:
+            conn.execute("BEGIN TRANSACTION")
+
+            member = conn.execute(
+                """
+                SELECT role
+                FROM workspace_memberships
+                WHERE workspace_id = ?
+                  AND user_id = ?
+                  AND is_active = TRUE
+                """,
+                [workspace_id, user_id],
+            ).fetchone()
+
+            if member is None:
+                raise ValueError("Active workspace membership not found.")
+
+            old_role = member[0]
+
+            if old_role == "OWNER":
+                owner_count = conn.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM workspace_memberships
+                    WHERE workspace_id = ?
+                      AND role = 'OWNER'
+                      AND is_active = TRUE
+                    """,
+                    [workspace_id],
+                ).fetchone()[0]
+
+                if owner_count <= 1:
+                    raise ValueError(
+                        "The last workspace owner cannot be demoted."
+                    )
+
+            conn.execute(
+                """
+                UPDATE workspace_memberships
+                SET role = ?,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE workspace_id = ?
+                  AND user_id = ?
+                """,
+                [new_role, workspace_id, user_id],
+            )
+
+            self._bump_permissions_version(conn, user_id)
+            conn.execute("COMMIT")
+
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+        finally:
+            conn.close()
+
+    def deactivate_member(
+        self,
+        workspace_id: str,
+        user_id: str,
+    ) -> None:
+        conn = self._get_connection()
+
+        try:
+            conn.execute("BEGIN TRANSACTION")
+
+            member = conn.execute(
+                """
+                SELECT role
+                FROM workspace_memberships
+                WHERE workspace_id = ?
+                  AND user_id = ?
+                  AND is_active = TRUE
+                """,
+                [workspace_id, user_id],
+            ).fetchone()
+
+            if member is None:
+                raise ValueError("Active workspace membership not found.")
+
+            if member[0] == "OWNER":
+                owner_count = conn.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM workspace_memberships
+                    WHERE workspace_id = ?
+                      AND role = 'OWNER'
+                      AND is_active = TRUE
+                    """,
+                    [workspace_id],
+                ).fetchone()[0]
+
+                if owner_count <= 1:
+                    raise ValueError(
+                        "The last workspace owner cannot be deactivated."
+                    )
+
+            conn.execute(
+                """
+                UPDATE workspace_memberships
+                SET is_active = FALSE,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE workspace_id = ?
+                  AND user_id = ?
+                """,
+                [workspace_id, user_id],
+            )
+
+            self._bump_permissions_version(conn, user_id)
+            conn.execute("COMMIT")
+
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+        finally:
+            conn.close()
+
+    def list_user_workspaces(
+        self,
+        user_id: str,
+    ) -> list[dict[str, Any]]:
+        conn = self._get_connection()
+
+        try:
+            rows = conn.execute(
+                """
+                SELECT
+                    w.workspace_id,
+                    w.name,
+                    w.slug,
+                    m.role,
+                    m.created_at AS membership_created_at
+                FROM workspace_memberships AS m
+                INNER JOIN workspaces AS w
+                    ON w.workspace_id = m.workspace_id
+                WHERE m.user_id = ?
+                  AND m.is_active = TRUE
+                  AND w.is_active = TRUE
+                ORDER BY w.name
+                """,
+                [user_id],
+            ).fetchall()
+
+            columns = [item[0] for item in conn.description]
+
+            return [
+                dict(zip(columns, row, strict=True))
+                for row in rows
+            ]
+
+        finally:
+            conn.close()
+
+==========================================================================================
+FILE: src\persistence\auth_store.py
+==========================================================================================
+from __future__ import annotations
+
+import secrets
+import uuid
+from pathlib import Path
+from typing import Any
+
+import duckdb
+from argon2 import PasswordHasher
+from argon2.exceptions import (
+    InvalidHashError,
+    VerificationError,
+    VerifyMismatchError,
+)
+
+from src.api.core.config import settings
+
+
+class AuthStore:
+    """Persistent authentication storage backed by DuckDB."""
+
+    _password_hasher = PasswordHasher()
+    _dummy_password = secrets.token_urlsafe(32)
+    _dummy_password_hash = _password_hasher.hash(_dummy_password)
+    def __init__(self, db_path: str | None = None) -> None:
+        self.db_path = str(db_path or settings.auth_database_path)
+
+        if self.db_path != ":memory:":
+            Path(self.db_path).parent.mkdir(
+                parents=True,
+                exist_ok=True,
+            )
+
+        self._initialize_schema()
+
+    def _get_connection(self) -> duckdb.DuckDBPyConnection:
+        return duckdb.connect(self.db_path)
+
+    def _initialize_schema(self) -> None:
+        conn = self._get_connection()
+
+        try:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS users (
+                    user_id VARCHAR PRIMARY KEY,
+                    email VARCHAR NOT NULL UNIQUE,
+                    password_hash VARCHAR NOT NULL,
+                    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                    permissions_version INTEGER NOT NULL DEFAULT 1,
+                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS sessions (
+                    session_id VARCHAR PRIMARY KEY,
+                    user_id VARCHAR NOT NULL,
+                    expires_at TIMESTAMP NOT NULL,
+                    revoked_at TIMESTAMP,
+                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_users_email
+                ON users(email)
+            """)
+
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_sessions_user_id
+                ON sessions(user_id)
+            """)
+
+        finally:
+            conn.close()
+
+    @staticmethod
+    def normalize_email(email: str) -> str:
+        return email.strip().casefold()
+
+    @staticmethod
+    def _row_to_dict(
+        conn: duckdb.DuckDBPyConnection,
+        row: tuple[Any, ...] | None,
+    ) -> dict[str, Any] | None:
+        if row is None:
+            return None
+
+        columns = [item[0] for item in conn.description]
+        return dict(zip(columns, row, strict=True))
+
+    def create_user(
+        self,
+        email: str,
+        password: str,
+    ) -> dict[str, Any]:
+        normalized_email = self.normalize_email(email)
+
+        if not normalized_email:
+            raise ValueError("Email cannot be empty.")
+
+        if not password:
+            raise ValueError("Password cannot be empty.")
+
+        password_hash = self._password_hasher.hash(password)
+        user_id = str(uuid.uuid4())
+
+        conn = self._get_connection()
+
+        try:
+            conn.execute(
+                """
+                INSERT INTO users (
+                    user_id,
+                    email,
+                    password_hash,
+                    is_active,
+                    permissions_version
+                )
+                VALUES (?, ?, ?, TRUE, 1)
+                """,
+                [user_id, normalized_email, password_hash],
+            )
+        finally:
+            conn.close()
+
+        user = self.get_user_by_email(normalized_email)
+
+        if user is None:
+            raise RuntimeError("User creation could not be verified.")
+
+        return user
+
+    def get_user_by_email(
+        self,
+        email: str,
+    ) -> dict[str, Any] | None:
+        normalized_email = self.normalize_email(email)
+
+        conn = self._get_connection()
+
+        try:
+            row = conn.execute(
+                """
+                SELECT
+                    user_id,
+                    email,
+                    is_active,
+                    permissions_version,
+                    created_at
+                FROM users
+                WHERE email = ?
+                """,
+                [normalized_email],
+            ).fetchone()
+
+            return self._row_to_dict(conn, row)
+
+        finally:
+            conn.close()
+
+    def get_user_by_id(
+        self,
+        user_id: str,
+    ) -> dict[str, Any] | None:
+        conn = self._get_connection()
+
+        try:
+            row = conn.execute(
+                """
+                SELECT
+                    user_id,
+                    email,
+                    is_active,
+                    permissions_version,
+                    created_at
+                FROM users
+                WHERE user_id = ?
+                """,
+                [user_id],
+            ).fetchone()
+
+            return self._row_to_dict(conn, row)
+
+        finally:
+            conn.close()
+
+    def verify_user_password(
+         self,
+        email: str,
+        password: str,
+    ) -> bool:
+        normalized_email = self.normalize_email(email)
+
+        conn = self._get_connection()
+
+        try:
+            row = conn.execute(
+                """
+                SELECT password_hash
+                FROM users
+                WHERE email = ?
+                """,
+                [normalized_email],
+            ).fetchone()
+
+        finally:
+             conn.close()
+
+        if row is None:
+            self._verify_dummy_password(password)
+            return False
+
+        stored_hash = row[0]
+
+        try:
+            verified = self._password_hasher.verify(
+                stored_hash,
+                password,
+            )
+        except VerifyMismatchError:
+            return False
+        except (VerificationError, InvalidHashError):
+            self._verify_dummy_password(password)
+            return False
+
+        if not verified:
+            return False
+
+        if self._password_hasher.check_needs_rehash(stored_hash):
+            updated_hash = self._password_hasher.hash(password)
+
+            conn = self._get_connection()
+
+            try:
+                conn.execute(
+                    """
+                    UPDATE users
+                    SET password_hash = ?
+                    WHERE email = ?
+                      AND password_hash = ?
+                    """,
+                    [
+                        updated_hash,
+                        normalized_email,
+                        stored_hash,
+                    ],
+                )
+
+            finally:
+                conn.close()
+
+        return True
+
+    def _verify_dummy_password(self, password: str) -> None:
+        try:
+            self._password_hasher.verify(
+                self._dummy_password_hash,
+                password,
+            )
+        except (
+            VerifyMismatchError,
+            VerificationError,
+            InvalidHashError,
+        ):
+            pass
+
+    def create_session(
+        self,
+        user_id: str,
+        expires_at: str,
+    ) -> str:
+        session_id = str(uuid.uuid4())
+
+        conn = self._get_connection()
+
+        try:
+            user = conn.execute(
+                """
+                SELECT user_id
+                FROM users
+                WHERE user_id = ?
+                  AND is_active = TRUE
+                """,
+                [user_id],
+            ).fetchone()
+
+            if user is None:
+                raise ValueError("Cannot create session for inactive or missing user.")
+
+            conn.execute(
+                """
+                INSERT INTO sessions (
+                    session_id,
+                    user_id,
+                    expires_at
+                )
+                VALUES (?, ?, CAST(? AS TIMESTAMP))
+                """,
+                [session_id, user_id, expires_at],
+            )
+
+        finally:
+            conn.close()
+
+        return session_id
+
+    def get_session(
+        self,
+        session_id: str,
+    ) -> dict[str, Any] | None:
+        conn = self._get_connection()
+
+        try:
+            row = conn.execute(
+                """
+                SELECT
+                    session_id,
+                    user_id,
+                    expires_at,
+                    revoked_at,
+                    created_at
+                FROM sessions
+                WHERE session_id = ?
+                """,
+                [session_id],
+            ).fetchone()
+
+            return self._row_to_dict(conn, row)
+
+        finally:
+            conn.close()
+
+    def revoke_session(self, session_id: str) -> None:
+        conn = self._get_connection()
+
+        try:
+            conn.execute(
+                """
+                UPDATE sessions
+                SET revoked_at = CURRENT_TIMESTAMP
+                WHERE session_id = ?
+                  AND revoked_at IS NULL
+                """,
+                [session_id],
+            )
+
+        finally:
+            conn.close()
+
+    def update_permissions_version(
+        self,
+        user_id: str,
+        version: int,
+    ) -> None:
+        if isinstance(version, bool) or version < 1:
+            raise ValueError("Permissions version must be a positive integer.")
+
+        conn = self._get_connection()
+
+        try:
+            conn.execute(
+                """
+                UPDATE users
+                SET permissions_version = ?
+                WHERE user_id = ?
+                """,
+                [version, user_id],
+            )
+
+        finally:
+            conn.close()
+
+
+==========================================================================================
+FILE: src\security\jwt.py
+==========================================================================================
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import jwt
+from jwt.exceptions import ImmatureSignatureError, InvalidTokenError
+
+from src.api.core.config import settings
+from src.persistence.auth_store import AuthStore
+
+
+class TokenService:
+    """Create and validate JWT access tokens."""
+
+    @staticmethod
+    def create_access_token(
+        user_id: str,
+        session_id: str,
+        permissions_version: int,
+        expires_at_dt: datetime | None = None,
+    ) -> tuple[str, int]:
+        if not user_id or not isinstance(user_id, str):
+            raise ValueError("A valid user_id is required.")
+
+        if not session_id or not isinstance(session_id, str):
+            raise ValueError("A valid session_id is required.")
+
+        if (
+            isinstance(permissions_version, bool)
+            or not isinstance(permissions_version, int)
+            or permissions_version < 1
+        ):
+            raise ValueError("Invalid permissions version.")
+
+        now = datetime.now(UTC)
+
+        expiration = expires_at_dt or (
+            now + timedelta(minutes=settings.jwt_access_token_expire_minutes)
+        )
+
+        if expiration.tzinfo is None:
+            expiration = expiration.replace(tzinfo=UTC)
+        else:
+            expiration = expiration.astimezone(UTC)
+
+        if expiration <= now:
+            raise ValueError("Token expiration must be in the future.")
+
+        payload = {
+            "sub": user_id,
+            "sid": session_id,
+            "ver": permissions_version,
+            "iat": now,
+            "exp": expiration,
+            "iss": settings.jwt_issuer,
+            "aud": settings.jwt_audience,
+        }
+
+        token = jwt.encode(
+            payload,
+            settings.jwt_secret_key.get_secret_value(),
+            algorithm=settings.jwt_algorithm,
+        )
+
+        return token, int(expiration.timestamp())
+
+    @staticmethod
+    def verify_and_decode_token(token: str) -> dict[str, Any]:
+        if not isinstance(token, str) or not token.strip():
+            raise ValueError("Token is missing or invalid.")
+
+        try:
+            payload = jwt.decode(
+                token,
+                settings.jwt_secret_key.get_secret_value(),
+                algorithms=["HS256"],
+                issuer=settings.jwt_issuer,
+                audience=settings.jwt_audience,
+                options={
+                    "require": [
+                        "sub",
+                        "sid",
+                        "ver",
+                        "iat",
+                        "exp",
+                        "iss",
+                        "aud",
+                    ],
+                    "verify_signature": True,
+                    "verify_exp": True,
+                    "verify_iat": True,
+                    "verify_iss": True,
+                    "verify_aud": True,
+                },
+            )
+
+        except ImmatureSignatureError as exc:
+            raise ValueError("Token issued in the future.") from exc
+
+        except InvalidTokenError as exc:
+            raise ValueError("Token validation failed.") from exc
+
+        user_id = payload.get("sub")
+        session_id = payload.get("sid")
+        permissions_version = payload.get("ver")
+
+        if not isinstance(user_id, str) or not user_id:
+            raise ValueError("Invalid or missing 'sub' claim.")
+
+        if not isinstance(session_id, str) or not session_id:
+            raise ValueError("Invalid or missing 'sid' claim.")
+
+        if (
+            isinstance(permissions_version, bool)
+            or not isinstance(permissions_version, int)
+            or permissions_version < 1
+        ):
+            raise ValueError("Invalid or missing 'ver' claim.")
+
+        return payload
+
+
+class SessionAuthService:
+    """Validate JWT identity against persistent user and session records."""
+
+    def __init__(self, auth_store: AuthStore | None = None) -> None:
+        self.auth_store = auth_store or AuthStore()
+
+    @staticmethod
+    def _to_utc(value: Any) -> datetime:
+        if isinstance(value, str):
+            value = datetime.fromisoformat(value)
+
+        if not isinstance(value, datetime):
+         raise TypeError("Invalid session expiration.")
+
+        if value.tzinfo is None:
+            return value.replace(tzinfo=UTC)
+
+        return value.astimezone(UTC)
+
+    def authenticate_request(self, token: str) -> dict[str, Any]:
+        payload = TokenService.verify_and_decode_token(token)
+
+        user_id = payload["sub"]
+        session_id = payload["sid"]
+        token_version = payload["ver"]
+
+        session = self.auth_store.get_session(session_id)
+
+        if session is None:
+            raise ValueError("Session is invalid or does not exist.")
+
+        if session.get("user_id") != user_id:
+            raise ValueError("Session does not belong to this user.")
+
+        if session.get("revoked_at") is not None:
+            raise ValueError("Session has been revoked.")
+
+        expires_at = self._to_utc(session.get("expires_at"))
+
+        if expires_at <= datetime.now(UTC):
+            raise ValueError("Session has expired.")
+
+        user = self.auth_store.get_user_by_id(user_id)
+
+        if user is None or not user.get("is_active"):
+            raise ValueError("User account is inactive or does not exist")
+
+        if user["permissions_version"] != token_version:
+            raise ValueError("User permissions have changed.")
+
+        return {
+            "user_id": user["user_id"],
+            "email": user["email"],
+            "session_id": session_id,
+            "permissions_version": user["permissions_version"],
+        }
+
+==========================================================================================
+FILE: tests\test_api\test_lpsme_router.py
+==========================================================================================
+
+from __future__ import annotations
+
+import pytest
+from fastapi.testclient import TestClient
+
+from src.api.app import app
+from src.persistence.auth_store import AuthStore
+
+client = TestClient(app)
+
+
+@pytest.fixture
+def authenticated_headers(monkeypatch, tmp_path):
+    db_file = tmp_path / "lpsme_auth_test.duckdb"
+    store = AuthStore(db_path=str(db_file))
+
+    store.create_user(
+        "lpsme_test@example.com",
+        "SecurePass123!",
+    )
+
+    monkeypatch.setattr(
+        "src.api.routers.auth.AuthStore",
+        lambda db_path=None: store,
+    )
+
+    monkeypatch.setattr(
+        "src.security.jwt.AuthStore",
+        lambda db_path=None: store,
+    )
+
+    login_response = client.post(
+        "/api/v1/auth/login",
+        json={
+            "email": "lpsme_test@example.com",
+            "password": "SecurePass123!",
+        },
+    )
+
+    assert login_response.status_code == 200
+
+    token = login_response.json()["access_token"]
+
+    return {"Authorization": f"Bearer {token}"}
+
+
+def test_health_endpoint():
+    response = client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "healthy"
+
+
+def test_lpsme_dossier_requires_authentication():
+    payload = {
+        "org_id": "ORG-API-1",
+        "legal_name": "SARL API Motors",
+        "sector": "Luxury Automotive",
+        "strategic_fit": 88.0,
+        "operational_cap": 90.0,
+        "regulatory_score": 100.0,
+        "rc_number": "16/00-999999",
+    }
+
+    response = client.post(
+        "/api/v1/lpsme/dossier",
+        json=payload,
+    )
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Could not validate credentials."
+
+
+def test_lpsme_dossier_endpoint(authenticated_headers):
+    payload = {
+        "org_id": "ORG-API-1",
+        "legal_name": "SARL API Motors",
+        "sector": "Luxury Automotive",
+        "strategic_fit": 88.0,
+        "operational_cap": 90.0,
+        "regulatory_score": 100.0,
+        "rc_number": "16/00-999999",
+    }
+
+    response = client.post(
+        "/api/v1/lpsme/dossier",
+        json=payload,
+        headers=authenticated_headers,
+    )
+
+    assert response.status_code == 200
+
+    data = response.json()
+
+    assert data["scorecard"]["composite_score"] > 80.0
+    assert data["regulatory_assessment"]["decision"] in (
+        "ELIGIBLE",
+        "CONDITIONAL",
+    )
+
+
+def test_lpsme_graph_export_requires_authentication():
+    response = client.get("/api/v1/lpsme/graph/export")
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Could not validate credentials."
+
+
+def test_lpsme_graph_export_authenticated(authenticated_headers):
+    response = client.get(
+        "/api/v1/lpsme/graph/export",
+        headers=authenticated_headers,
+    )
+
+    assert response.status_code == 200

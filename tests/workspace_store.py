@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import pytest
 
@@ -41,7 +41,7 @@ def test_create_workspace_creates_owner_membership(stores):
 
 
 def test_add_member_and_list_workspaces(stores):
-    _, workspaces, owner_id = stores
+    auth, workspaces, owner_id = stores
 
     member_id = auth.create_user(
         email="analyst@example.com",
@@ -69,7 +69,7 @@ def test_add_member_and_list_workspaces(stores):
 
 
 def test_user_cannot_be_added_twice(stores):
-    _, workspaces, owner_id = stores
+    auth, workspaces, owner_id = stores
 
     member_id = auth.create_user(
         email="duplicate@example.com",
@@ -97,7 +97,7 @@ def test_user_cannot_be_added_twice(stores):
 
 
 def test_owner_cannot_be_assigned_through_role_update(stores):
-    _, workspaces, owner_id = stores
+    auth, workspaces, owner_id = stores
 
     member_id = auth.create_user(
         email="member@example.com",
@@ -141,7 +141,7 @@ def test_last_owner_cannot_be_deactivated(stores):
 
 
 def test_membership_changes_increment_permissions_version(stores):
-    _, workspaces, owner_id = stores
+    auth, workspaces, owner_id = stores
 
     member_id = auth.create_user(
         email="version@example.com",

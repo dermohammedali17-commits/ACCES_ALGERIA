@@ -1,4 +1,3 @@
-
 from __future__ import annotations
 
 from typing import Any
@@ -7,7 +6,11 @@ import duckdb
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 
-from src.api.dependencies.auth import get_current_user
+from src.api.dependencies.auth import (
+    enforce_admin_target,
+    enforce_workspace_roles,
+    get_current_user,
+)
 from src.persistence.workspace_store import WorkspaceStore
 
 router = APIRouter(prefix="/workspaces", tags=["Workspaces"])
@@ -59,46 +62,6 @@ def _require_membership(
     return membership
 
 
-def _require_manager(
-    membership: dict[str, Any],
-    allowed_roles: set[str],
-) -> None:
-    if membership["role"] not in allowed_roles:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Insufficient workspace permissions.",
-        )
-
-
-def _require_admin_target(
-    actor_role: str,
-    target_membership: dict[str, Any] | None,
-    new_role: str | None = None,
-) -> None:
-    """Prevent ADMIN users from managing OWNER or ADMIN memberships."""
-    if actor_role == "OWNER":
-        return
-
-    if actor_role != "ADMIN":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Insufficient workspace permissions.",
-        )
-
-    if target_membership is not None:
-        if target_membership["role"] not in {"ANALYST", "VIEWER"}:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="ADMIN cannot manage OWNER or ADMIN memberships.",
-            )
-
-    if new_role == "ADMIN":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="ADMIN cannot assign the ADMIN role.",
-        )
-
-
 @router.post("", status_code=status.HTTP_201_CREATED)
 def create_workspace(
     payload: WorkspaceCreateRequest,
@@ -119,7 +82,10 @@ def create_workspace(
     except duckdb.ConstraintException as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Workspace slug already exists or violates a database constraint.",
+            detail=(
+                "Workspace slug already exists or violates "
+                "a database constraint."
+            ),
         ) from exc
 
 
@@ -195,8 +161,9 @@ def add_workspace_member(
         current_user["user_id"],
     )
 
-    _require_manager(actor, {"OWNER", "ADMIN"})
-    _require_admin_target(
+    enforce_workspace_roles(actor, "OWNER", "ADMIN")
+
+    enforce_admin_target(
         actor["role"],
         target_membership=None,
         new_role=payload.role,
@@ -234,7 +201,7 @@ def update_workspace_member_role(
         current_user["user_id"],
     )
 
-    _require_manager(actor, {"OWNER", "ADMIN"})
+    enforce_workspace_roles(actor, "OWNER", "ADMIN")
 
     target = store.get_membership(workspace_id, user_id)
 
@@ -244,7 +211,7 @@ def update_workspace_member_role(
             detail="Active workspace membership not found.",
         )
 
-    _require_admin_target(
+    enforce_admin_target(
         actor["role"],
         target_membership=target,
         new_role=payload.role,
@@ -278,7 +245,7 @@ def deactivate_workspace_member(
         current_user["user_id"],
     )
 
-    _require_manager(actor, {"OWNER", "ADMIN"})
+    enforce_workspace_roles(actor, "OWNER", "ADMIN")
 
     target = store.get_membership(workspace_id, user_id)
 
@@ -288,7 +255,7 @@ def deactivate_workspace_member(
             detail="Active workspace membership not found.",
         )
 
-    _require_admin_target(
+    enforce_admin_target(
         actor["role"],
         target_membership=target,
     )

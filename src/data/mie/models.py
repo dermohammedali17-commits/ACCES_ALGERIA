@@ -39,6 +39,8 @@ class Observation:
     validation_status: str = "UNVERIFIED"
     confidence_level: str | None = None
     attributes: dict[str, Any] = field(default_factory=dict)
+    observation_id: str | None = None
+    provenance_id: str | None = None
 
 
 @dataclass(frozen=True)

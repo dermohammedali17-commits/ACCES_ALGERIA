@@ -147,9 +147,11 @@ def test_lpsme_dossier_endpoint_owner_access(workspace_context):
     data = response.json()
 
     assert data["scorecard"]["composite_score"] > 80.0
-    assert data["regulatory_assessment"]["decision"] in (
-        "ELIGIBLE",
-        "CONDITIONAL",
+    assert data["regulatory_assessment"]["decision"] == "UNKNOWN"
+
+    assert any(
+        "not VERIFIED or QUALIFIED" in reason
+        for reason in data["regulatory_assessment"]["blocking_reasons"]
     )
 
 

@@ -5,6 +5,7 @@ import pandas as pd
 import pytest
 
 from src.data.mie.engine import MarketIntelligenceEngine
+from src.data.mie.evidence_integration import create_observation_identity
 from src.data.mie.metadata import SOURCES, WORLD_BANK_SOURCES
 from src.data.mie.models import EvidenceBundle, Observation, Retrieval
 from src.data.mie.persistence import freshness, load_bundle, retention_due, save_bundle
@@ -174,3 +175,273 @@ def test_presentation_includes_provenance_and_missing_coverage_only():
     assert "missing none" not in text
     assert "FACT" in text
     assert "score" not in text.lower()
+def test_observation_identity_is_deterministic_and_source_specific():
+    first = create_observation_identity(
+        source_id="world_bank.gdp_current_usd",
+        indicator_id="NY.GDP.MKTP.CD",
+        unit="current US$",
+        geography="Algeria (DZA)",
+        period="2023",
+        attributes={"region": "Africa", "sector": "economy"},
+    )
+
+    second = create_observation_identity(
+        source_id="world_bank.gdp_current_usd",
+        indicator_id="NY.GDP.MKTP.CD",
+        unit="current US$",
+        geography="Algeria (DZA)",
+        period="2023",
+        attributes={"sector": "economy", "region": "Africa"},
+    )
+
+    mirror = create_observation_identity(
+        source_id="comtrade.selected_reporter_mirror_exports",
+        indicator_id="8703",
+        unit="USD",
+        geography="Algeria (DZA)",
+        period="2023",
+    )
+
+    assert first == second
+    assert first.startswith("obs-")
+    assert first != mirror
+
+
+def test_engine_attaches_unique_retrieval_provenance_without_upgrading_verification():
+    engine = MarketIntelligenceEngine(
+        FakeComtrade(),
+        FakeWorldBank(),
+    )
+
+    first_bundle = engine.collect(2022, 2023)
+    second_bundle = engine.collect(2022, 2023)
+
+    assert first_bundle.observations
+    assert second_bundle.observations
+
+    first_ids = set()
+    second_ids = set()
+    first_provenance_ids = set()
+    second_provenance_ids = set()
+
+    for observation in first_bundle.observations:
+        assert observation.observation_id
+        assert observation.provenance_id
+
+        first_ids.add(observation.observation_id)
+        first_provenance_ids.add(observation.provenance_id)
+
+        record = engine.provenance_tracker.get_provenance(
+            observation.provenance_id
+        )
+
+        assert record is not None
+        assert record.source_id == observation.source_id
+        assert record.record_key == observation.observation_id
+        assert record.source_url == observation.source_url
+        assert record.validation_status == "UNVERIFIED"
+
+    for observation in second_bundle.observations:
+        assert observation.observation_id
+        assert observation.provenance_id
+
+        second_ids.add(observation.observation_id)
+        second_provenance_ids.add(observation.provenance_id)
+
+        record = engine.provenance_tracker.get_provenance(
+            observation.provenance_id
+        )
+
+        assert record is not None
+        assert record.validation_status == "UNVERIFIED"
+
+    assert first_ids == second_ids
+    assert first_provenance_ids.isdisjoint(second_provenance_ids)
+
+    assert all(
+        observation.validation_status == "UNVERIFIED"
+        for observation in first_bundle.observations
+    )
+
+
+def test_provenance_persistence_survives_tracker_restart(tmp_path):
+    from src.data.mie.evidence_integration import build_mie_source_registry
+    from src.evidence.provenance import ProvenanceTracker
+
+    ledger = tmp_path / "provenance.jsonl"
+    registry = build_mie_source_registry()
+
+    first_tracker = ProvenanceTracker(
+        registry=registry,
+        storage_path=ledger,
+    )
+
+    original = first_tracker.register_provenance(
+        source_id="world_bank.gdp_current_usd",
+        record_key="obs-test-001",
+        source_url="https://api.worldbank.org/test",
+        validation_status="UNVERIFIED",
+        confidence_level=None,
+        lineage_metadata={"indicator_id": "NY.GDP.MKTP.CD"},
+    )
+
+    assert ledger.exists()
+
+    second_tracker = ProvenanceTracker(
+        registry=registry,
+        storage_path=ledger,
+    )
+
+    restored = second_tracker.get_provenance(original.provenance_id)
+
+    assert restored is not None
+    assert restored == original
+    assert restored.validation_status == "UNVERIFIED"
+
+
+def test_provenance_persistence_preserves_multiple_retrievals(tmp_path):
+    from src.data.mie.evidence_integration import build_mie_source_registry
+    from src.evidence.provenance import ProvenanceTracker
+
+    ledger = tmp_path / "provenance.jsonl"
+    registry = build_mie_source_registry()
+
+    tracker = ProvenanceTracker(registry=registry, storage_path=ledger)
+
+    first = tracker.register_provenance(
+        source_id="world_bank.gdp_current_usd",
+        record_key="obs-test-002",
+        source_url="https://api.worldbank.org/test",
+    )
+
+    second = tracker.register_provenance(
+        source_id="world_bank.gdp_current_usd",
+        record_key="obs-test-002",
+        source_url="https://api.worldbank.org/test",
+    )
+
+    restored_tracker = ProvenanceTracker(
+        registry=registry,
+        storage_path=ledger,
+    )
+
+    records = restored_tracker.list_provenance()
+
+    assert first.provenance_id != second.provenance_id
+    assert len(records) == 2
+    assert records[0].record_key == records[1].record_key
+    assert records[0].provenance_id != records[1].provenance_id
+def test_mie_provenance_survives_engine_restart(tmp_path):
+    ledger = tmp_path / "mie_provenance.jsonl"
+
+    first_engine = MarketIntelligenceEngine(
+        FakeComtrade(),
+        FakeWorldBank(),
+        provenance_storage_path=str(ledger),
+    )
+
+    first_bundle = first_engine.collect(2022, 2023)
+
+    assert ledger.exists()
+    assert first_bundle.observations
+
+    first_observations = {
+        observation.provenance_id: observation
+        for observation in first_bundle.observations
+    }
+
+    second_engine = MarketIntelligenceEngine(
+        FakeComtrade(),
+        FakeWorldBank(),
+        provenance_storage_path=str(ledger),
+    )
+
+    for provenance_id, observation in first_observations.items():
+        restored = second_engine.provenance_tracker.get_provenance(
+            provenance_id
+        )
+
+        assert restored is not None
+        assert restored.record_key == observation.observation_id
+        assert restored.source_id == observation.source_id
+        assert restored.validation_status == "UNVERIFIED"
+
+    assert len(second_engine.provenance_tracker.list_provenance()) >= len(
+        first_observations
+    )
+
+
+def test_provenance_corrupted_ledger_reports_line_number(tmp_path):
+    from src.data.mie.evidence_integration import build_mie_source_registry
+    from src.evidence.provenance import ProvenanceTracker
+
+    ledger = tmp_path / "corrupted_provenance.jsonl"
+
+    ledger.write_text(
+        '{"invalid": "record"}\n'
+        '{"broken_json": \n',
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="line 1"):
+        ProvenanceTracker(
+            registry=build_mie_source_registry(),
+            storage_path=ledger,
+        )
+
+
+def test_provenance_write_failure_does_not_mutate_memory(
+    tmp_path,
+    monkeypatch,
+):
+    from src.data.mie.evidence_integration import build_mie_source_registry
+    from src.evidence.provenance import ProvenanceTracker
+
+    tracker = ProvenanceTracker(
+        registry=build_mie_source_registry(),
+        storage_path=tmp_path / "provenance.jsonl",
+    )
+
+    def fail_persistence(record):
+        raise OSError("Simulated storage failure")
+
+    monkeypatch.setattr(tracker, "_persist_record", fail_persistence)
+
+    with pytest.raises(OSError, match="Simulated storage failure"):
+        tracker.register_provenance(
+            source_id="world_bank.gdp_current_usd",
+            record_key="obs-failure-test",
+            source_url="https://api.worldbank.org/test",
+        )
+
+    assert tracker.list_provenance() == ()
+
+
+def test_mie_bundle_preserves_observation_provenance_links(tmp_path):
+    ledger = tmp_path / "mie_provenance.jsonl"
+
+    engine = MarketIntelligenceEngine(
+        FakeComtrade(),
+        FakeWorldBank(),
+        provenance_storage_path=str(ledger),
+    )
+
+    bundle = engine.collect(2022, 2023)
+
+    bundle_path = save_bundle(bundle, tmp_path / "bundles")
+    restored = load_bundle(bundle_path)
+
+    assert restored["schema_version"] == "1.0"
+    assert restored["observations"]
+
+    for observation in restored["observations"]:
+        assert observation["observation_id"]
+        assert observation["provenance_id"]
+
+        provenance = engine.provenance_tracker.get_provenance(
+            observation["provenance_id"]
+        )
+
+        assert provenance is not None
+        assert provenance.record_key == observation["observation_id"]
+        assert provenance.source_id == observation["source_id"]

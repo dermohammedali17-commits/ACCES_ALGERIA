@@ -1,0 +1,749 @@
+ACCESS ALGERIA - WORKSPACE AUTH INTEGRATION
+
+========== src/persistence/auth_store.py ==========
+
+from __future__ import annotations
+
+import secrets
+import uuid
+from pathlib import Path
+from typing import Any
+
+import duckdb
+from argon2 import PasswordHasher
+from argon2.exceptions import (
+    InvalidHashError,
+    VerificationError,
+    VerifyMismatchError,
+)
+
+from src.api.core.config import settings
+
+
+class AuthStore:
+    """Persistent authentication storage backed by DuckDB."""
+
+    _password_hasher = PasswordHasher()
+    _dummy_password = secrets.token_urlsafe(32)
+    _dummy_password_hash = _password_hasher.hash(_dummy_password)
+    def __init__(self, db_path: str | None = None) -> None:
+        self.db_path = str(db_path or settings.auth_database_path)
+
+        if self.db_path != ":memory:":
+            Path(self.db_path).parent.mkdir(
+                parents=True,
+                exist_ok=True,
+            )
+
+        self._initialize_schema()
+
+    def _get_connection(self) -> duckdb.DuckDBPyConnection:
+        return duckdb.connect(self.db_path)
+
+    def _initialize_schema(self) -> None:
+        conn = self._get_connection()
+
+        try:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS users (
+                    user_id VARCHAR PRIMARY KEY,
+                    email VARCHAR NOT NULL UNIQUE,
+                    password_hash VARCHAR NOT NULL,
+                    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                    permissions_version INTEGER NOT NULL DEFAULT 1,
+                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS sessions (
+                    session_id VARCHAR PRIMARY KEY,
+                    user_id VARCHAR NOT NULL,
+                    expires_at TIMESTAMP NOT NULL,
+                    revoked_at TIMESTAMP,
+                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_users_email
+                ON users(email)
+            """)
+
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_sessions_user_id
+                ON sessions(user_id)
+            """)
+
+        finally:
+            conn.close()
+
+    @staticmethod
+    def normalize_email(email: str) -> str:
+        return email.strip().casefold()
+
+    @staticmethod
+    def _row_to_dict(
+        conn: duckdb.DuckDBPyConnection,
+        row: tuple[Any, ...] | None,
+    ) -> dict[str, Any] | None:
+        if row is None:
+            return None
+
+        columns = [item[0] for item in conn.description]
+        return dict(zip(columns, row, strict=True))
+
+    def create_user(
+        self,
+        email: str,
+        password: str,
+    ) -> dict[str, Any]:
+        normalized_email = self.normalize_email(email)
+
+        if not normalized_email:
+            raise ValueError("Email cannot be empty.")
+
+        if not password:
+            raise ValueError("Password cannot be empty.")
+
+        password_hash = self._password_hasher.hash(password)
+        user_id = str(uuid.uuid4())
+
+        conn = self._get_connection()
+
+        try:
+            conn.execute(
+                """
+                INSERT INTO users (
+                    user_id,
+                    email,
+                    password_hash,
+                    is_active,
+                    permissions_version
+                )
+                VALUES (?, ?, ?, TRUE, 1)
+                """,
+                [user_id, normalized_email, password_hash],
+            )
+        finally:
+            conn.close()
+
+        user = self.get_user_by_email(normalized_email)
+
+        if user is None:
+            raise RuntimeError("User creation could not be verified.")
+
+        return user
+
+    def get_user_by_email(
+        self,
+        email: str,
+    ) -> dict[str, Any] | None:
+        normalized_email = self.normalize_email(email)
+
+        conn = self._get_connection()
+
+        try:
+            row = conn.execute(
+                """
+                SELECT
+                    user_id,
+                    email,
+                    is_active,
+                    permissions_version,
+                    created_at
+                FROM users
+                WHERE email = ?
+                """,
+                [normalized_email],
+            ).fetchone()
+
+            return self._row_to_dict(conn, row)
+
+        finally:
+            conn.close()
+
+    def get_user_by_id(
+        self,
+        user_id: str,
+    ) -> dict[str, Any] | None:
+        conn = self._get_connection()
+
+        try:
+            row = conn.execute(
+                """
+                SELECT
+                    user_id,
+                    email,
+                    is_active,
+                    permissions_version,
+                    created_at
+                FROM users
+                WHERE user_id = ?
+                """,
+                [user_id],
+            ).fetchone()
+
+            return self._row_to_dict(conn, row)
+
+        finally:
+            conn.close()
+
+    def verify_user_password(
+         self,
+        email: str,
+        password: str,
+    ) -> bool:
+        normalized_email = self.normalize_email(email)
+
+        conn = self._get_connection()
+
+        try:
+            row = conn.execute(
+                """
+                SELECT password_hash
+                FROM users
+                WHERE email = ?
+                """,
+                [normalized_email],
+            ).fetchone()
+
+        finally:
+             conn.close()
+
+        if row is None:
+            self._verify_dummy_password(password)
+            return False
+
+        stored_hash = row[0]
+
+        try:
+            verified = self._password_hasher.verify(
+                stored_hash,
+                password,
+            )
+        except VerifyMismatchError:
+            return False
+        except (VerificationError, InvalidHashError):
+            self._verify_dummy_password(password)
+            return False
+
+        if not verified:
+            return False
+
+        if self._password_hasher.check_needs_rehash(stored_hash):
+            updated_hash = self._password_hasher.hash(password)
+
+            conn = self._get_connection()
+
+            try:
+                conn.execute(
+                    """
+                    UPDATE users
+                    SET password_hash = ?
+                    WHERE email = ?
+                      AND password_hash = ?
+                    """,
+                    [
+                        updated_hash,
+                        normalized_email,
+                        stored_hash,
+                    ],
+                )
+
+            finally:
+                conn.close()
+
+        return True
+
+    def _verify_dummy_password(self, password: str) -> None:
+        try:
+            self._password_hasher.verify(
+                self._dummy_password_hash,
+                password,
+            )
+        except (
+            VerifyMismatchError,
+            VerificationError,
+            InvalidHashError,
+        ):
+            pass
+
+    def create_session(
+        self,
+        user_id: str,
+        expires_at: str,
+    ) -> str:
+        session_id = str(uuid.uuid4())
+
+        conn = self._get_connection()
+
+        try:
+            user = conn.execute(
+                """
+                SELECT user_id
+                FROM users
+                WHERE user_id = ?
+                  AND is_active = TRUE
+                """,
+                [user_id],
+            ).fetchone()
+
+            if user is None:
+                raise ValueError("Cannot create session for inactive or missing user.")
+
+            conn.execute(
+                """
+                INSERT INTO sessions (
+                    session_id,
+                    user_id,
+                    expires_at
+                )
+                VALUES (?, ?, CAST(? AS TIMESTAMP))
+                """,
+                [session_id, user_id, expires_at],
+            )
+
+        finally:
+            conn.close()
+
+        return session_id
+
+    def get_session(
+        self,
+        session_id: str,
+    ) -> dict[str, Any] | None:
+        conn = self._get_connection()
+
+        try:
+            row = conn.execute(
+                """
+                SELECT
+                    session_id,
+                    user_id,
+                    expires_at,
+                    revoked_at,
+                    created_at
+                FROM sessions
+                WHERE session_id = ?
+                """,
+                [session_id],
+            ).fetchone()
+
+            return self._row_to_dict(conn, row)
+
+        finally:
+            conn.close()
+
+    def revoke_session(self, session_id: str) -> None:
+        conn = self._get_connection()
+
+        try:
+            conn.execute(
+                """
+                UPDATE sessions
+                SET revoked_at = CURRENT_TIMESTAMP
+                WHERE session_id = ?
+                  AND revoked_at IS NULL
+                """,
+                [session_id],
+            )
+
+        finally:
+            conn.close()
+
+    def update_permissions_version(
+        self,
+        user_id: str,
+        version: int,
+    ) -> None:
+        if isinstance(version, bool) or version < 1:
+            raise ValueError("Permissions version must be a positive integer.")
+
+        conn = self._get_connection()
+
+        try:
+            conn.execute(
+                """
+                UPDATE users
+                SET permissions_version = ?
+                WHERE user_id = ?
+                """,
+                [version, user_id],
+            )
+
+        finally:
+            conn.close()
+
+
+========== src/api/routers/auth.py ==========
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta, timezone
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel, EmailStr, Field
+
+from src.api.core.config import settings
+from src.api.dependencies.auth import get_current_user
+from src.persistence.auth_store import AuthStore
+from src.security.jwt import SessionAuthService, TokenService
+
+router = APIRouter(prefix="/auth", tags=["Authentication"])
+
+
+class LoginRequest(BaseModel):
+    email: EmailStr
+    password: str = Field(..., min_length=1)
+
+
+class LoginResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    expires_at: int
+    user_id: str
+    email: str
+
+
+class LogoutResponse(BaseModel):
+    message: str
+
+
+@router.post("/login", response_model=LoginResponse)
+def login(payload: LoginRequest) -> dict[str, Any]:
+    """Authenticate user credentials, create a persistent session, and issue a session-bound JWT."""
+    auth_store = AuthStore()
+    norm_email = auth_store.normalize_email(payload.email)
+
+    generic_err = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Invalid email or password.",
+    )
+
+    password_valid = auth_store.verify_user_password(
+        norm_email,
+        payload.password,
+    )
+
+    user = auth_store.get_user_by_email(norm_email)
+
+    if not password_valid or not user or not user["is_active"]:
+        raise generic_err
+
+    # Unified UTC expiration calculation shared between session and JWT
+    now_utc = datetime.now(UTC)
+    expire_delta_mins = settings.jwt_access_token_expire_minutes
+    expires_dt = now_utc + timedelta(minutes=expire_delta_mins)
+
+    session_id = auth_store.create_session(user["user_id"], expires_dt.isoformat())
+
+    token, exp_epoch = TokenService.create_access_token(
+        user_id=user["user_id"],
+        session_id=session_id,
+        permissions_version=user["permissions_version"],
+        expires_at_dt=expires_dt,
+    )
+
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "expires_at": exp_epoch,
+        "user_id": user["user_id"],
+        "email": user["email"],
+    }
+
+
+@router.post("/logout", response_model=LogoutResponse)
+def logout(current_user: dict[str, Any] = Depends(get_current_user)) -> dict[str, str]:
+    """Revoke the current persisted session, immediately invalidating the associated JWT."""
+    auth_store = AuthStore()
+    session_id = current_user["session_id"]
+    auth_store.revoke_session(session_id)
+    return {"message": "Successfully logged out."}
+
+
+@router.get("/me")
+def get_current_user_profile(current_user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    """Return profile details for the authenticated user session."""
+    return {
+        "user_id": current_user["user_id"],
+        "email": current_user["email"],
+        "session_id": current_user["session_id"],
+    }
+
+========== tests/test_api/test_lpsme_router.py ==========
+
+
+from __future__ import annotations
+
+import pytest
+from fastapi.testclient import TestClient
+
+from src.api.app import app
+from src.api.core.config import settings
+from src.persistence.auth_store import AuthStore
+from src.persistence.workspace_store import WorkspaceStore
+
+client = TestClient(app)
+
+
+def login(email: str, password: str) -> dict[str, str]:
+    response = client.post(
+        "/api/v1/auth/login",
+        json={"email": email, "password": password},
+    )
+    assert response.status_code == 200
+    token = response.json()["access_token"]
+    return {"Authorization": f"Bearer {token}"}
+
+
+@pytest.fixture
+def workspace_context(monkeypatch, tmp_path):
+    db_file = tmp_path / "lpsme_auth_test.duckdb"
+
+    auth_store = AuthStore(db_path=str(db_file))
+    workspace_store = WorkspaceStore(db_path=str(db_file))
+
+    owner = auth_store.create_user(
+        "lpsme_test@example.com",
+        "SecurePass123!",
+    )
+
+    workspace = workspace_store.create_workspace(
+        name="LPSME Test Workspace",
+        slug="lpsme-test-workspace",
+        owner_user_id=owner["user_id"],
+    )
+
+    monkeypatch.setattr(
+        "src.api.routers.auth.AuthStore",
+        lambda db_path=None: auth_store,
+    )
+
+    monkeypatch.setattr(
+        "src.security.jwt.AuthStore",
+        lambda db_path=None: auth_store,
+    )
+
+    monkeypatch.setattr(
+        "src.api.dependencies.auth.WorkspaceStore",
+        lambda db_path=None: workspace_store,
+    )
+
+    monkeypatch.setattr(settings, "rate_limiting_enabled", False)
+
+    owner_headers = login(
+        "lpsme_test@example.com",
+        "SecurePass123!",
+    )
+
+    owner_headers["X-Workspace-ID"] = workspace["workspace_id"]
+
+    return {
+        "auth_store": auth_store,
+        "workspace_store": workspace_store,
+        "workspace": workspace,
+        "owner": owner,
+        "owner_headers": owner_headers,
+    }
+
+
+def test_health_endpoint():
+    response = client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "healthy"
+
+
+def test_lpsme_dossier_requires_authentication(workspace_context):
+    payload = {
+        "org_id": "ORG-API-1",
+        "legal_name": "SARL API Motors",
+        "sector": "Luxury Automotive",
+        "strategic_fit": 88.0,
+        "operational_cap": 90.0,
+        "regulatory_score": 100.0,
+        "rc_number": "16/00-999999",
+    }
+
+    response = client.post(
+        "/api/v1/lpsme/dossier",
+        json=payload,
+        headers={
+            "X-Workspace-ID": workspace_context["workspace"]["workspace_id"]
+        },
+    )
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Could not validate credentials."
+
+
+def test_lpsme_dossier_requires_workspace_header(workspace_context):
+    headers = {
+        "Authorization": workspace_context["owner_headers"]["Authorization"]
+    }
+
+    response = client.post(
+        "/api/v1/lpsme/dossier",
+        json={
+            "org_id": "ORG-API-1",
+            "legal_name": "SARL API Motors",
+            "sector": "Luxury Automotive",
+            "strategic_fit": 88.0,
+            "operational_cap": 90.0,
+            "regulatory_score": 100.0,
+        },
+        headers=headers,
+    )
+
+    assert response.status_code == 422
+
+
+def test_lpsme_dossier_endpoint_owner_access(workspace_context):
+    response = client.post(
+        "/api/v1/lpsme/dossier",
+        json={
+            "org_id": "ORG-API-1",
+            "legal_name": "SARL API Motors",
+            "sector": "Luxury Automotive",
+            "strategic_fit": 88.0,
+            "operational_cap": 90.0,
+            "regulatory_score": 100.0,
+            "rc_number": "16/00-999999",
+        },
+        headers=workspace_context["owner_headers"],
+    )
+
+    assert response.status_code == 200
+
+    data = response.json()
+
+    assert data["scorecard"]["composite_score"] > 80.0
+    assert data["regulatory_assessment"]["decision"] in (
+        "ELIGIBLE",
+        "CONDITIONAL",
+    )
+
+
+def test_lpsme_graph_export_requires_authentication(workspace_context):
+    response = client.get(
+        "/api/v1/lpsme/graph/export",
+        headers={
+            "X-Workspace-ID": workspace_context["workspace"]["workspace_id"]
+        },
+    )
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Could not validate credentials."
+
+
+def test_lpsme_graph_export_owner_access(workspace_context):
+    response = client.get(
+        "/api/v1/lpsme/graph/export",
+        headers=workspace_context["owner_headers"],
+    )
+
+    assert response.status_code == 200
+
+
+def test_non_member_cannot_access_workspace(workspace_context):
+    auth_store = workspace_context["auth_store"]
+
+    outsider = auth_store.create_user(
+        "outsider@example.com",
+        "SecurePass123!",
+    )
+
+    outsider_headers = login(
+        "outsider@example.com",
+        "SecurePass123!",
+    )
+    outsider_headers["X-Workspace-ID"] = (
+        workspace_context["workspace"]["workspace_id"]
+    )
+
+    response = client.get(
+        "/api/v1/lpsme/graph/export",
+        headers=outsider_headers,
+    )
+
+    assert response.status_code == 403
+    assert response.json()["detail"] == (
+        "Access to this workspace is not permitted."
+    )
+
+
+def test_viewer_cannot_generate_dossier(workspace_context):
+    auth_store = workspace_context["auth_store"]
+    workspace_store = workspace_context["workspace_store"]
+    workspace_id = workspace_context["workspace"]["workspace_id"]
+
+    viewer = auth_store.create_user(
+        "viewer@example.com",
+        "SecurePass123!",
+    )
+
+    workspace_store.add_member(
+        workspace_id=workspace_id,
+        user_id=viewer["user_id"],
+        role="VIEWER",
+    )
+
+    viewer_headers = login(
+        "viewer@example.com",
+        "SecurePass123!",
+    )
+    viewer_headers["X-Workspace-ID"] = workspace_id
+
+    response = client.post(
+        "/api/v1/lpsme/dossier",
+        json={
+            "org_id": "ORG-VIEWER-1",
+            "legal_name": "Viewer Test Company",
+            "sector": "Luxury Automotive",
+            "strategic_fit": 80.0,
+            "operational_cap": 80.0,
+            "regulatory_score": 80.0,
+        },
+        headers=viewer_headers,
+    )
+
+    assert response.status_code == 403
+    assert response.json()["detail"] == (
+        "Insufficient workspace permissions."
+    )
+
+
+def test_viewer_cannot_export_graph(workspace_context):
+    auth_store = workspace_context["auth_store"]
+    workspace_store = workspace_context["workspace_store"]
+    workspace_id = workspace_context["workspace"]["workspace_id"]
+
+    viewer = auth_store.create_user(
+        "viewer_graph@example.com",
+        "SecurePass123!",
+    )
+
+    workspace_store.add_member(
+        workspace_id=workspace_id,
+        user_id=viewer["user_id"],
+        role="VIEWER",
+    )
+
+    viewer_headers = login(
+        "viewer_graph@example.com",
+        "SecurePass123!",
+    )
+    viewer_headers["X-Workspace-ID"] = workspace_id
+
+    response = client.get(
+        "/api/v1/lpsme/graph/export",
+        headers=viewer_headers,
+    )
+
+    assert response.status_code == 403
+    assert response.json()["detail"] == (
+        "Insufficient workspace permissions."
+    )

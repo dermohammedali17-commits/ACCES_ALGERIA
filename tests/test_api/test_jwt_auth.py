@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
@@ -641,3 +641,35 @@ def test_session_user_mismatch_is_rejected(auth_store):
         match="Session does not belong to this user",
     ):
         auth_service.authenticate_request(token)
+
+
+def test_token_rejects_expiration_beyond_configured_maximum():
+    excessive_expiration = datetime.now(UTC) + timedelta(
+        minutes=settings.jwt_access_token_expire_minutes + 5
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="configured maximum lifetime",
+    ):
+        TokenService.create_access_token(
+            "test-user",
+            "test-session",
+            1,
+            expires_at_dt=excessive_expiration,
+        )
+
+
+@pytest.mark.parametrize(
+    "invalid_value",
+    [
+        object(),
+        "not-a-valid-datetime",
+    ],
+)
+def test_invalid_session_expiration_raises_value_error(invalid_value):
+    with pytest.raises(
+    (ValueError, TypeError),
+    match="Invalid session expiration",
+):
+        SessionAuthService._to_utc(invalid_value)

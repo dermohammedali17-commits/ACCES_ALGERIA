@@ -59,8 +59,22 @@ class DecisionOrchestrator:
 
     @staticmethod
     def _quality_status(report: Any) -> str:
-        status = report.status
-        return status.value if hasattr(status, "value") else str(status)
+        status = (
+            report.status
+            if hasattr(report, "status")
+            else report.get("status")
+            if isinstance(report, dict)
+            else None
+        )
+
+        if status is None:
+            raise ValueError("P06 report has no status")
+
+        return (
+            status.value.upper()
+            if hasattr(status, "value")
+            else str(status).upper()
+        )
 
     @staticmethod
     def _mie_status(retrievals: Any) -> tuple[EngineStatus, str]:
@@ -177,6 +191,34 @@ class DecisionOrchestrator:
                         classification=IntelligenceClassification.MISSING_DATA,
                         description=mie_reason,
                     )
+                )
+
+            if mie_status == EngineStatus.FAILED:
+                executions.extend(
+                    [
+                        EngineExecutionRecord(
+                            engine_name="P06",
+                            status=EngineStatus.NOT_RUN,
+                            reason="MIE retrieval failed; no evidence bundle can be assessed.",
+                        ),
+                        EngineExecutionRecord(
+                            engine_name="P04",
+                            status=EngineStatus.NOT_RUN,
+                            reason="MIE retrieval failed; opportunity evaluation was not executed.",
+                        ),
+                    ]
+                )
+
+                return ExecutiveDecisionPackage(
+                    opportunity_id=opportunity.opportunity_id,
+                    opportunity_name=opportunity.name,
+                    required_engines=list(self.REQUIRED_ENGINES),
+                    engine_executions=executions,
+                    findings=findings,
+                    missing_information=missing_information,
+                    critical_blockers=blockers,
+                    mie_evidence_summary=mie_summary,
+                    recommended_next_action="INVESTIGATE_MIE_FAILURE_AND_RETRY",
                 )
 
         except Exception as exc:  # noqa: BLE001  # noqa: BLE001  # noqa: BLE001  # noqa: BLE001  # noqa: BLE001 as exc:  # noqa: BLE001 as exc:  # noqa: BLE001 as exc:  # noqa: BLE001 as exc:

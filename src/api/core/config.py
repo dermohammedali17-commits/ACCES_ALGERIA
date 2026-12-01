@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import ipaddress
 from typing import Any
@@ -112,6 +112,10 @@ class Settings(BaseSettings):
             "default",
         }
         if self.environment.lower() in ("production", "prod"):
+            if self.debug_mode:
+                raise ValueError(
+                    "DEBUG_MODE must be disabled in production."
+                )
             if secret_val in insecure_defaults:
                 raise ValueError(
                     "Insecure or default JWT_SECRET_KEY detected in production environment. "

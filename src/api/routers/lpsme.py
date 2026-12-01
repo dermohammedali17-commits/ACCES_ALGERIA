@@ -1,4 +1,4 @@
-﻿
+
 from __future__ import annotations
 
 from typing import Any
@@ -36,12 +36,7 @@ class DossierRequest(BaseModel):
 def _build_workspace_graph(
     storage: LPSMEStorage,
 ) -> LocalPartnerGraphEngine:
-    graph = LocalPartnerGraphEngine()
-
-    for relationship in storage.get_relationships():
-        graph.add_relationship(relationship)
-
-    return graph
+    return LocalPartnerGraphEngine.from_storage(storage)
 
 
 @router.post("/dossier")
